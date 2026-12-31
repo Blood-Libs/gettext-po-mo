@@ -1,0 +1,239 @@
+/// Complete C / GNU gettext `.po` string escaping and zero-allocation unescaping.
+/// Supports `\n`, `\r`, `\t`, `\\`, `\"`, `\a`, `\b`, `\f`, `\v`, `\0`, octal `\NNN`,
+/// and hexadecimal `\xHH` escape sequences.
+namespace gettext_po_mo
+
+/// One decoded piece yielded by `PoUnescapeIter` with zero heap allocations.
+@derive(Copy, Eq, Show)
+pub enum UnescapePiece {
+    /// Contiguous raw byte range containing no backslashes (borrowed from source).
+    Raw { span: Span },
+    /// Single decoded byte produced from a C escape sequence.
+    Byte { value: u8 },
+}
+
+/// Zero-allocation SIMD-accelerated unescape iterator over the inner content of a `.po` string literal.
+@derive(Copy, Eq, Show)
+pub struct PoUnescapeIter {
+    pub pos: u64,
+    pub line: u64,
+    pub base_offset: u64,
+}
+
+/// Construct a `PoUnescapeIter` starting at byte 0 of `raw`.
+@inline(always)
+pub fn PoUnescapeIter.new(line: u64, base_offset: u64) -> PoUnescapeIter {
+    PoUnescapeIter { pos: 0u64, line: line, base_offset: base_offset }
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+priv fn is_octal_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 55u8
+}
+
+/// Advance the unescape iterator by one contiguous raw run or one decoded escape byte.
+/// Uses `std.bytes.find_byte` to skip unescaped runs at SIMD speed.
+pub fn PoUnescapeIter.next(mut it: PoUnescapeIter, raw: [u8]) -> Option<UnescapePiece> fails { GettextError } {
+    let n: u64 = raw.len()
+    if it.pos >= n {
+        return .None
+    }
+    let bs: u64 = std.bytes.find_byte(raw, it.pos, n, 92u8)
+    if bs > it.pos {
+        let sp: Span = Span.new(it.pos, bs)
+        it.pos = bs
+        return .Some(.Raw { span: sp })
+    }
+    // raw[it.pos] == '\\'
+    let esc_pos: u64 = it.pos
+    if esc_pos + 1u64 >= n {
+        fail GettextError.InvalidEscape { line: it.line, offset: it.base_offset + esc_pos }
+    }
+    let code: u8 = raw[esc_pos + 1u64]
+    let out_byte: u8 = match code {
+        110u8 => { // 'n'
+            it.pos = esc_pos + 2u64
+            10u8
+        },
+        114u8 => { // 'r'
+            it.pos = esc_pos + 2u64
+            13u8
+        },
+        116u8 => { // 't'
+            it.pos = esc_pos + 2u64
+            9u8
+        },
+        92u8 => { // '\\'
+            it.pos = esc_pos + 2u64
+            92u8
+        },
+        34u8 => { // '"'
+            it.pos = esc_pos + 2u64
+            34u8
+        },
+        97u8 => { // 'a' (BEL 0x07)
+            it.pos = esc_pos + 2u64
+            7u8
+        },
+        98u8 => { // 'b' (BS 0x08)
+            it.pos = esc_pos + 2u64
+            8u8
+        },
+        102u8 => { // 'f' (FF 0x0C)
+            it.pos = esc_pos + 2u64
+            12u8
+        },
+        118u8 => { // 'v' (VT 0x0B)
+            it.pos = esc_pos + 2u64
+            11u8
+        },
+        120u8 => { // 'x' hex \xHH (1 or 2 hex digits)
+            if esc_pos + 2u64 >= n {
+                fail GettextError.InvalidEscape { line: it.line, offset: it.base_offset + esc_pos }
+            }
+            let .Some(d0) = hex_val(raw[esc_pos + 2u64]) else {
+                fail GettextError.InvalidEscape { line: it.line, offset: it.base_offset + esc_pos }
+            }
+            let val: u8 = d0
+            let next_p: u64 = esc_pos + 3u64
+            if next_p < n {
+                if hex_val(raw[next_p]) is .Some(d1) {
+                    val = (val << 4u8) | d1
+                    next_p += 1u64
+                }
+            }
+            it.pos = next_p
+            val
+        },
+        b if is_octal_digit(b) => { // \0 .. \377 (1 to 3 octal digits)
+            let val: u32 = (b - 48u8).to_u32()
+            let next_p: u64 = esc_pos + 2u64
+            let count: u64 = 1u64
+            while count < 3u64 && next_p < n && is_octal_digit(raw[next_p]) {
+                val = (val << 3u32) | (raw[next_p] - 48u8).to_u32()
+                next_p += 1u64
+                count += 1u64
+            }
+            if val > 255u32 {
+                fail GettextError.InvalidEscape { line: it.line, offset: it.base_offset + esc_pos }
+            }
+            it.pos = next_p
+            val.to_u8()
+        },
+        _ => {
+            fail GettextError.InvalidEscape { line: it.line, offset: it.base_offset + esc_pos }
+        },
+    }
+    .Some(.Byte { value: out_byte })
+}
+
+/// Unescape a `.po` string literal body into a reusable `std.bytes.Bytes` buffer.
+/// When `out` already has sufficient capacity (`raw.len()`), performs 0 heap allocations.
+pub fn unescape_po_into(raw: [u8], mut out: std.bytes.Bytes, line: u64, base_offset: u64) fails { GettextError } {
+    let it: PoUnescapeIter = PoUnescapeIter.new(line, base_offset)
+    loop {
+        let .Some(piece) = it.next(raw)? else { break }
+        match piece {
+            .Raw { span } => out.push_bytes(span.slice(raw)),
+            .Byte { value } => out.push_byte(value),
+        }
+    }
+}
+
+/// Zero-allocation unescape into a caller-provided mutable byte slice `dst`.
+/// Returns the number of decoded bytes written. Proven `@budget(max_heap_allocs: 0)`.
+pub fn unescape_po_to_slice(raw: [u8], mut dst: [u8], line: u64, base_offset: u64) -> u64 fails { GettextError } {
+    let it: PoUnescapeIter = PoUnescapeIter.new(line, base_offset)
+    let w: u64 = 0u64
+    let cap: u64 = dst.len()
+    loop {
+        let .Some(piece) = it.next(raw)? else { break }
+        match piece {
+            .Raw { span } => {
+                let s: [u8] = span.slice(raw)
+                let slen: u64 = s.len()
+                if w + slen > cap {
+                    fail GettextError.BufferTooSmall { needed: w + slen, capacity: cap }
+                }
+                let i: u64 = 0u64
+                while i < slen {
+                    dst[w + i] = s[i]
+                    i += 1u64
+                }
+                w += slen
+            },
+            .Byte { value } => {
+                if w + 1u64 > cap {
+                    fail GettextError.BufferTooSmall { needed: w + 1u64, capacity: cap }
+                }
+                dst[w] = value
+                w += 1u64
+            },
+        }
+    }
+    w
+}
+
+/// Convenience helper: unescape a `.po` string body into an owned UTF-8 `str`.
+pub fn unescape_po(raw: str) -> str fails { GettextError } {
+    let raw_bytes: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_bytes.len())
+    unescape_po_into(raw_bytes, mut out, 1u64, 0u64)?
+    bytes_to_str(out.view_of(), 0u64)?
+}
+
+/// Append the `.po`-escaped representation of `raw` into `out` (without surrounding quotes).
+pub fn escape_po_into(raw: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    let run_start: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        let needs_esc: bool = b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8
+            || b == 9u8 || b == 7u8 || b == 8u8 || b == 12u8 || b == 11u8 || b == 0u8
+        if needs_esc {
+            if i > run_start {
+                out.push_bytes(raw[run_start..i])
+            }
+            match b {
+                34u8 => out.push_str("\\\""),
+                92u8 => out.push_str("\\\\"),
+                10u8 => out.push_str("\\n"),
+                13u8 => out.push_str("\\r"),
+                9u8 => out.push_str("\\t"),
+                7u8 => out.push_str("\\a"),
+                8u8 => out.push_str("\\b"),
+                12u8 => out.push_str("\\f"),
+                11u8 => out.push_str("\\v"),
+                0u8 => out.push_str("\\0"),
+                _ => out.push_byte(b),
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run_start {
+        out.push_bytes(raw[run_start..n])
+    }
+}
+
+/// Escape a `str` for emission inside a `.po` double-quoted literal.
+pub fn escape_po(raw: str) -> str {
+    let raw_bytes: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_bytes.len() + 8u64)
+    escape_po_into(raw_bytes, mut out)
+    out.into_str_lossy()
+}

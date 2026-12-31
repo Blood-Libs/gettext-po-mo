@@ -1,0 +1,409 @@
+/// Comprehensive test suite for `.po` streaming (`PoStream` & `PoEntryIter`),
+/// C escaping/unescaping, owned `PoCatalog` parsing, `PoWriter` round-trip,
+/// error diagnostics, and `@budget(max_heap_allocs: 0)` proofs.
+namespace gettext_po_mo
+
+test "po_full_featured_catalog_parse" {
+    let src: str = "\u{FEFF}# License header line 1\n# License header line 2\n\nmsgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: demo 1.0\\n\"\n\"Language: pt_BR\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Plural-Forms: nplurals=2; plural=(n > 1);\\n\"\n\n# Translator note 1\n# Translator note 2\n#. Extracted developer note\n#: src/main.c:42 src/ui.c:108 https://example.org/docs\n#, c-format, fuzzy\n#| msgctxt \"old-ctx\"\n#| msgid \"Old \"\n#| \"message\"\nmsgctxt \"menu\"\nmsgid \"Open file\"\nmsgstr \"Abrir arquivo\"\n\n#: src/count.c:15\n#, c-format\nmsgid \"%d item\"\nmsgid_plural \"%d items\"\nmsgstr[0] \"%d item\"\nmsgstr[1] \"%d itens\"\n\nmsgid \"\"\n\"Line one\\n\"\n\"Line two\\t\\\"quoted\\\"\\\\end\"\nmsgstr \"\"\n\"Linha um\\n\"\n\"Linha dois\\t\\\"citado\\\"\\\\fim\"\n\n#~ msgid \"legacy key\"\n#~ msgstr \"chave antiga\"\n"
+
+    let cat: PoCatalog = parse_po(src)?
+    assert cat.header_comments.len() == 2u64
+    assert cat.header_comments[0u64] == "License header line 1"
+    assert cat.header_comments[1u64] == "License header line 2"
+    assert !cat.metadata_is_fuzzy
+    assert cat.metadata.len() == 4u64
+    assert cat.metadata_get("Project-Id-Version") == .Some("demo 1.0")
+    assert cat.metadata_get("Language") == .Some("pt_BR")
+    assert cat.metadata_get("Content-Type") == .Some("text/plain; charset=UTF-8")
+    assert cat.metadata_get("Plural-Forms") == .Some("nplurals=2; plural=(n > 1);")
+    assert cat.plural_index(0u64)? == .Some(0u64)
+    assert cat.plural_index(1u64)? == .Some(0u64)
+    assert cat.plural_index(2u64)? == .Some(1u64)
+
+    assert cat.entries.len() == 4u64
+    assert cat.fuzzy_count() == 1u64
+    assert cat.obsolete_count() == 1u64
+    assert cat.translated_count() == 2u64
+
+    let e0: view PoEntry = cat.entries[0u64]
+    assert e0.msgctxt == .Some("menu")
+    assert e0.msgid == "Open file"
+    assert e0.msgstr == .Some("Abrir arquivo")
+    assert e0.tcomment() == .Some("Translator note 1\nTranslator note 2")
+    assert e0.comment() == .Some("Extracted developer note")
+    assert e0.occurrences.len() == 3u64
+    assert e0.occurrences[0u64] == PoOccurrence.new("src/main.c", "42")
+    assert e0.occurrences[1u64] == PoOccurrence.new("src/ui.c", "108")
+    assert e0.occurrences[2u64] == PoOccurrence.new("https://example.org/docs", "")
+    assert e0.flags.len() == 2u64
+    assert e0.has_flag("c-format")
+    assert e0.is_fuzzy()
+    assert e0.previous_msgctxt == .Some("old-ctx")
+    assert e0.previous_msgid == .Some("Old message")
+    assert !e0.obsolete
+    assert !e0.is_translated()
+
+    let e1: view PoEntry = cat.entries[1u64]
+    assert e1.is_plural()
+    assert e1.msgid == "%d item"
+    assert e1.msgid_plural == .Some("%d items")
+    assert e1.msgstr_plural.len() == 2u64
+    assert e1.msgstr_plural[0u64] == "%d item"
+    assert e1.msgstr_plural[1u64] == "%d itens"
+    assert e1.is_translated()
+
+    let e2: view PoEntry = cat.entries[2u64]
+    assert e2.msgid == "Line one\nLine two\t\"quoted\"\\end"
+    assert e2.msgstr == .Some("Linha um\nLinha dois\t\"citado\"\\fim")
+    assert e2.is_translated()
+
+    let e3: view PoEntry = cat.entries[3u64]
+    assert e3.obsolete
+    assert e3.msgid == "legacy key"
+    assert e3.msgstr == .Some("chave antiga")
+    assert !e3.is_translated()
+}
+
+test "po_all_c_escape_sequences_and_octal_hex" {
+    let raw: [u8] = "a\\nb\\rc\\td\\\\e\\\"f\\ag\\bh\\fi\\vj\\0k\\101\\x42\\x7a\\7!"
+    let dst: [u8; 64] = [0u8; 64]
+    let written: u64 = unescape_po_to_slice(raw, mut dst, 1u64, 0u64)?
+    let expected: [u8; 25] = [
+        97u8, 10u8, 98u8, 13u8, 99u8, 9u8, 100u8, 92u8, 101u8, 34u8,
+        102u8, 7u8, 103u8, 8u8, 104u8, 12u8, 105u8, 11u8, 106u8, 0u8,
+        107u8, 65u8, 66u8, 122u8, 7u8,
+    ]
+    assert written == 26u64
+    let i: u64 = 0u64
+    while i < 25u64 {
+        assert dst[i] == expected[i]
+        i += 1u64
+    }
+    assert dst[25u64] == 33u8 // '!'
+
+    let raw2: [u8] = "\\377\\xF"
+    let dst2: [u8; 8] = [0u8; 8]
+    let w2: u64 = unescape_po_to_slice(raw2, mut dst2, 1u64, 0u64)?
+    assert w2 == 2u64
+    assert dst2[0u64] == 255u8
+    assert dst2[1u64] == 15u8
+
+    let sample: str = "tab\tnewline\ncr\rquote\"slash\\bell\u{0007}bs\u{0008}ff\u{000C}vt\u{000B}café"
+    let esc: str = escape_po(sample)
+    assert unescape_po(esc)? == sample
+}
+
+test "po_unescape_buffer_too_small_error" {
+    let raw: [u8] = "hello\\nworld"
+    let tiny: [u8; 4] = [0u8; 4]
+    let res: Result<u64, GettextError> = try unescape_po_to_slice(raw, mut tiny, 1u64, 0u64)
+    let failed: bool = match res {
+        .Err(.BufferTooSmall { needed, capacity }) => needed > capacity && capacity == 4u64,
+        _ => false,
+    }
+    assert failed
+}
+
+test "po_invalid_escape_errors" {
+    let bad_list: [str; 5] = ["abc\\", "bad\\q", "oct\\400", "hex\\x", "hex\\xGG"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let res: Result<str, GettextError> = try unescape_po(bad_list[i])
+        let failed: bool = match res {
+            .Err(.InvalidEscape { .. }) => true,
+            _ => false,
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+test "po_fuzzy_header_and_repeated_metadata_keys" {
+    let src: str = "# Top comment\n#, fuzzy\nmsgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: app\\n\"\n\"Language-Team: Team A \\n\"\n\"Language-Team: <team@example.org>\\n\"\n\nmsgid \"Hi\"\nmsgstr \"Oi\"\n"
+    let cat: PoCatalog = parse_po(src)?
+    assert cat.metadata_is_fuzzy
+    assert cat.metadata_get("Project-Id-Version") == .Some("app")
+    assert cat.metadata_get("Language-Team") == .Some("Team A<team@example.org>")
+    assert cat.entries.len() == 1u64
+    assert cat.find(.None, "Hi") is .Some(_)
+}
+
+test "po_crlf_and_empty_inputs" {
+    let empty: PoCatalog = parse_po("")?
+    assert empty.entries.is_empty()
+    assert empty.metadata.is_empty()
+
+    let header_only: PoCatalog = parse_po("# Just a header\n#\n# End\n")?
+    assert header_only.header_comments.len() == 3u64
+    assert header_only.entries.is_empty()
+
+    let crlf: str = "msgid \"hello\"\r\nmsgstr \"mundo\"\r\n\r\nmsgctxt \"btn\"\r\nmsgid \"OK\"\r\nmsgstr \"Certo\"\r\n"
+    let cat: PoCatalog = parse_po(crlf)?
+    assert cat.entries.len() == 2u64
+    assert cat.entries[0u64].msgstr == .Some("mundo")
+    assert cat.entries[1u64].msgctxt == .Some("btn")
+    assert cat.entries[1u64].msgstr == .Some("Certo")
+}
+
+test "po_previous_multiline_and_obsolete_prev_ignored" {
+    let src: str = "#| msgctxt \"old\"\n#| msgid \"hello \"\n#| \"world\"\n#| msgid_plural \"hellos\"\nmsgid \"hi\"\nmsgid_plural \"his\"\nmsgstr[0] \"oi\"\nmsgstr[1] \"ois\"\n\n#~| msgid \"ignored obsolete prev\"\n#~ msgid \"gone\"\n#~ msgstr \"ido\"\n"
+    let cat: PoCatalog = parse_po(src)?
+    assert cat.entries.len() == 2u64
+    assert cat.entries[0u64].previous_msgctxt == .Some("old")
+    assert cat.entries[0u64].previous_msgid == .Some("hello world")
+    assert cat.entries[0u64].previous_msgid_plural == .Some("hellos")
+    assert cat.entries[1u64].obsolete
+    assert cat.entries[1u64].msgid == "gone"
+}
+
+test "po_indented_lines_and_weird_occurrences" {
+    let src: str = "  # Indented header\n\n  #: \n  #: src/a.rs:10 src/b.rs C:\\\\proj\\\\f.c:notnum path/no_line\n  #, c-format, no-wrap\n  msgid \"indented\"\n  msgstr \"recuado\"\n"
+    let cat: PoCatalog = parse_po(src)?
+    assert cat.header_comments.len() == 1u64
+    assert cat.header_comments[0u64] == "Indented header"
+    assert cat.entries.len() == 1u64
+    let e: view PoEntry = cat.entries[0u64]
+    assert e.occurrences.len() == 4u64
+    assert e.occurrences[0u64] == PoOccurrence.new("src/a.rs", "10")
+    assert e.occurrences[1u64] == PoOccurrence.new("src/b.rs", "")
+    assert e.occurrences[2u64] == PoOccurrence.new("C:\\\\proj\\\\f.c:notnum", "")
+    assert e.occurrences[3u64] == PoOccurrence.new("path/no_line", "")
+    assert e.flags.len() == 2u64
+    assert e.has_flag("c-format")
+    assert e.has_flag("no-wrap")
+}
+
+test "po_multiple_msgctxt_same_msgid_disambiguation" {
+    let src: str = "msgctxt \"verb\"\nmsgid \"File\"\nmsgstr \"Arquivar\"\n\nmsgctxt \"noun\"\nmsgid \"File\"\nmsgstr \"Arquivo\"\n\nmsgid \"File\"\nmsgstr \"Ficheiro\"\n"
+    let cat: PoCatalog = parse_po(src)?
+    assert cat.entries.len() == 3u64
+    let .Some(e1) = cat.find(.Some("verb"), "File") else { assert false; return }
+    assert e1.msgstr == .Some("Arquivar")
+    let .Some(e2) = cat.find(.Some("noun"), "File") else { assert false; return }
+    assert e2.msgstr == .Some("Arquivo")
+    let .Some(e3) = cat.find(.None, "File") else { assert false; return }
+    assert e3.msgstr == .Some("Ficheiro")
+}
+
+test "po_out_of_order_plural_indices_and_multiline_msgstr_plural" {
+    let src: str = "msgid \"%d item\"\nmsgid_plural \"%d items\"\nmsgstr[2] \"\"\n\"%d \"\n\"itens (gen)\"\nmsgstr[0] \"%d item\"\nmsgstr[1] \"%d itens\"\n"
+    let cat: PoCatalog = parse_po(src)?
+    assert cat.entries.len() == 1u64
+    assert cat.entries[0u64].msgstr_plural.len() == 3u64
+    assert cat.entries[0u64].msgstr_plural[0u64] == "%d item"
+    assert cat.entries[0u64].msgstr_plural[1u64] == "%d itens"
+    assert cat.entries[0u64].msgstr_plural[2u64] == "%d itens (gen)"
+}
+
+test "po_syntax_error_diagnostics" {
+    // 1. Unterminated string
+    let r1: Result<PoCatalog, GettextError> = try parse_po("msgid \"unterminated\nmsgstr \"\"\n")
+    let e1: bool = match r1 {
+        .Err(.UnterminatedString { line, .. }) => line == 1u64,
+        _ => false,
+    }
+    assert e1
+
+    // 2. Unescaped quote inside string
+    let r2: Result<PoCatalog, GettextError> = try parse_po("msgid \"hello \"world\"\"\nmsgstr \"\"\n")
+    let e2: bool = match r2 {
+        .Err(.UnescapedQuote { line, .. }) => line == 1u64,
+        _ => false,
+    }
+    assert e2
+
+    // 3. Missing msgstr
+    let r3: Result<PoCatalog, GettextError> = try parse_po("msgid \"first\"\n\nmsgid \"second\"\nmsgstr \"ok\"\n")
+    let e3: bool = match r3 {
+        .Err(.MissingMsgstr { .. }) => true,
+        _ => false,
+    }
+    assert e3
+
+    // 4. Missing plural msgstr[n]
+    let r4: Result<PoCatalog, GettextError> = try parse_po("msgid \"one\"\nmsgid_plural \"many\"\n")
+    let e4: bool = match r4 {
+        .Err(.MissingPluralMsgstr { .. }) => true,
+        _ => false,
+    }
+    assert e4
+
+    // 5. Invalid plural index
+    let r5: Result<PoCatalog, GettextError> = try parse_po("msgid \"one\"\nmsgid_plural \"many\"\nmsgstr[abc] \"x\"\n")
+    let e5: bool = match r5 {
+        .Err(.InvalidPluralIndex { .. }) => true,
+        _ => false,
+    }
+    assert e5
+
+    // 6. Invalid previous continuation
+    let r6: Result<PoCatalog, GettextError> = try parse_po("#| \"orphan\"\nmsgid \"a\"\nmsgstr \"b\"\n")
+    let e6: bool = match r6 {
+        .Err(.InvalidPreviousContinuation { .. }) => true,
+        _ => false,
+    }
+    assert e6
+
+    // 7. Unknown previous keyword
+    let r7: Result<PoCatalog, GettextError> = try parse_po("#| bogus \"x\"\nmsgid \"a\"\nmsgstr \"b\"\n")
+    let e7: bool = match r7 {
+        .Err(.UnknownPreviousKeyword { .. }) => true,
+        _ => false,
+    }
+    assert e7
+
+    // 8. Invalid UTF-8
+    let bad_utf8: [u8; 16] = [
+        109u8, 115u8, 103u8, 105u8, 100u8, 32u8, 34u8, 0xFFu8,
+        34u8, 10u8, 109u8, 115u8, 103u8, 115u8, 116u8, 114u8,
+    ]
+    let r8: Result<PoCatalog, GettextError> = try parse_po_bytes(bad_utf8)
+    let e8: bool = match r8 {
+        .Err(.InvalidUtf8 { .. }) => true,
+        _ => false,
+    }
+    assert e8
+}
+
+test "po_writer_round_trip_preserves_full_catalog" {
+    let cat: PoCatalog = PoCatalog.new()
+    cat.header_comments.push("Generated catalog")
+    cat.metadata_set("Project-Id-Version", "alpha 2.0")
+    cat.metadata_set("Language", "pt_BR")
+    cat.metadata_set("Content-Type", "text/plain; charset=UTF-8")
+    cat.metadata_set("Plural-Forms", "nplurals=2; plural=(n > 1);")
+
+    let e1: PoEntry = PoEntry.new("Hello\n\"World\"\\path")
+    e1.msgctxt = .Some("greeting")
+    e1.msgstr = .Some("Olá\n\"Mundo\"\\caminho")
+    e1.translator_comments.push("Greeting note")
+    e1.extracted_comments.push("Shown on splash screen")
+    e1.occurrences.push(PoOccurrence.new("src/app.c", "12"))
+    e1.occurrences.push(PoOccurrence.new("src/ui.c", "99"))
+    e1.flags.push("c-format")
+    e1.previous_msgid = .Some("Old Hello")
+    cat.entries.push(move e1)
+
+    let e2: PoEntry = PoEntry.new("%d file")
+    e2.msgid_plural = .Some("%d files")
+    e2.msgstr_plural.push("%d arquivo")
+    e2.msgstr_plural.push("%d arquivos")
+    e2.flags.push("c-format")
+    cat.entries.push(move e2)
+
+    let e3: PoEntry = PoEntry.new("deprecated")
+    e3.msgstr = .Some("obsoleto")
+    e3.obsolete = true
+    cat.entries.push(move e3)
+
+    let serialized: str = write_po(cat)?
+    let reparsed: PoCatalog = parse_po(serialized)?
+
+    assert reparsed.header_comments == cat.header_comments
+    assert reparsed.metadata == cat.metadata
+    assert reparsed.entries.len() == 3u64
+    assert reparsed.entries[0u64].msgctxt == cat.entries[0u64].msgctxt
+    assert reparsed.entries[0u64].msgid == cat.entries[0u64].msgid
+    assert reparsed.entries[0u64].msgstr == cat.entries[0u64].msgstr
+    assert reparsed.entries[0u64].translator_comments == cat.entries[0u64].translator_comments
+    assert reparsed.entries[0u64].extracted_comments == cat.entries[0u64].extracted_comments
+    assert reparsed.entries[0u64].occurrences == cat.entries[0u64].occurrences
+    assert reparsed.entries[0u64].flags == cat.entries[0u64].flags
+    assert reparsed.entries[0u64].previous_msgid == cat.entries[0u64].previous_msgid
+    assert reparsed.entries[1u64].msgid_plural == cat.entries[1u64].msgid_plural
+    assert reparsed.entries[1u64].msgstr_plural == cat.entries[1u64].msgstr_plural
+    assert reparsed.entries[2u64].obsolete
+    assert reparsed.entries[2u64].msgid == "deprecated"
+}
+
+test "po_entry_iter_subslice_reparse_parity" {
+    let src: str = "# Top\nmsgid \"\"\nmsgstr \"\"\n\"Language: en\\n\"\n\n# Note A\n#: a.c:7\n#, fuzzy\nmsgid \"Alpha\"\nmsgstr \"Alfa\"\n\nmsgid \"Beta\"\nmsgstr \"Beta\"\n"
+    let raw: [u8] = src
+    let it: PoEntryIter = PoEntryIter.new(raw)
+    let .Some(s0) = it.next(raw)? else { assert false; return }
+    assert s0.is_header_entry
+    let .Some(s1) = it.next(raw)? else { assert false; return }
+    assert !s1.is_header_entry
+    assert s1.flag_count == 1u32
+    assert s1.occurrence_count == 1u32
+    assert bytes_eq_str(s1.first_msgid.slice(raw), "Alpha")
+
+    // Re-stream only entry 1's raw slice using PoStream.for_entry_slice
+    let sub: [u8] = s1.raw_entry_span.slice(raw)
+    let st: PoStream = PoStream.for_entry_slice(sub)
+    let saw_tc: bool = false
+    let saw_flag: bool = false
+    loop {
+        let .Some(ev) = st.next(sub)? else { break }
+        match ev {
+            .TranslatorComment { text } => {
+                saw_tc = bytes_eq_str(text.slice(sub), "Note A")
+            },
+            .Flag { name } => {
+                saw_flag = bytes_eq_str(name.slice(sub), "fuzzy")
+            },
+            _ => {},
+        }
+    }
+    assert saw_tc
+    assert saw_flag
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_po_entry_scan(data: [u8]) -> (u64, u64, u64, u64) fails { GettextError } {
+    let it: PoEntryIter = PoEntryIter.new(data)
+    let entries: u64 = 0u64
+    let plurals: u64 = 0u64
+    let obsoletes: u64 = 0u64
+    let total_unescaped: u64 = 0u64
+    let scratch: [u8; 256] = [0u8; 256]
+    loop {
+        let .Some(sp) = it.next(data)? else { break }
+        entries += 1u64
+        if sp.is_plural { plurals += 1u64 }
+        if sp.obsolete { obsoletes += 1u64 }
+        let n: u64 = unescape_po_to_slice(sp.first_msgid.slice(data), mut scratch, sp.start_line.to_u64(), sp.first_msgid.start)?
+        total_unescaped += n
+    }
+    (entries, plurals, obsoletes, total_unescaped)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_po_stream_walk(data: [u8]) -> (u64, u64, u64) fails { GettextError } {
+    let st: PoStream = PoStream.new(data)
+    let chunks: u64 = 0u64
+    let flags: u64 = 0u64
+    let occs: u64 = 0u64
+    loop {
+        let .Some(ev) = st.next(data)? else { break }
+        match ev {
+            .StringChunk { raw_inner, line, .. } => {
+                chunks += 1u64
+                let uit: PoUnescapeIter = PoUnescapeIter.new(line, raw_inner.start)
+                let slice: [u8] = raw_inner.slice(data)
+                loop {
+                    let .Some(_) = uit.next(slice)? else { break }
+                }
+            },
+            .Flag { .. } => { flags += 1u64 },
+            .Occurrence { .. } => { occs += 1u64 },
+            _ => {},
+        }
+    }
+    (chunks, flags, occs)
+}
+
+test "po_zero_alloc_streaming_and_unescape_budget_proof" {
+    let sample: str = "# Header\nmsgid \"\"\nmsgstr \"\"\n\"Language: en\\n\"\n\n#: a.c:1 b.c:2\n#, c-format, fuzzy\nmsgctxt \"ctx\"\nmsgid \"Hello\\t\\\"World\\\"\"\nmsgstr \"Ola\\t\\\"Mundo\\\"\"\n\nmsgid \"%d cat\"\nmsgid_plural \"%d cats\"\nmsgstr[0] \"%d gato\"\nmsgstr[1] \"%d gatos\"\n\n#~ msgid \"old\"\n#~ msgstr \"velho\"\n"
+    let raw: [u8] = sample
+    let (entries, plurals, obsoletes, unesc_len) = zero_alloc_po_entry_scan(raw)?
+    assert entries == 4u64
+    assert plurals == 1u64
+    assert obsoletes == 1u64
+    assert unesc_len == 13u64 + 6u64 + 3u64
+
+    let (chunks, flags, occs) = zero_alloc_po_stream_walk(raw)?
+    assert chunks >= 10u64
+    assert flags == 2u64
+    assert occs == 2u64
+}

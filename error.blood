@@ -1,0 +1,225 @@
+/// Core byte-span primitives, GNU gettext constants, error diagnostics, and
+/// zero-allocation byte/UTF-8 utilities for `gettext_po_mo`.
+namespace gettext_po_mo
+
+/// Little-endian GNU gettext `.mo` magic number (`de 12 04 95` on disk).
+pub const MO_MAGIC_LE: u32 = 0x9504_12deu32
+
+/// Big-endian GNU gettext `.mo` magic number as read in little-endian (`95 04 12 de` on disk).
+pub const MO_MAGIC_BE: u32 = 0xde12_0495u32
+
+/// Context separator byte (ASCII EOT, `0x04`) between `msgctxt` and `msgid` in `.mo` files.
+pub const MO_EOT_BYTE: u8 = 0x04u8
+
+/// Maximum nesting depth allowed when parsing/evaluating `Plural-Forms` expressions.
+pub const MAX_PLURAL_DEPTH: u64 = 64u64
+
+/// Endianness of a GNU gettext `.mo` binary file.
+@derive(Copy, Eq, Show)
+pub enum ByteOrder {
+    LittleEndian,
+    BigEndian,
+}
+
+/// Half-open byte span `[start, end)` within a borrowed `[u8]` buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Empty span at offset 0.
+pub const Span.EMPTY: Span = Span { start: 0u64, end: 0u64 }
+
+/// Construct a byte span `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Byte length of this span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff this span has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the underlying byte slice of this span from `data` without allocating.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b < a { data[a..a] } else { data[a..b] }
+}
+
+/// Copy-friendly diagnostics for `.po`, `.mo`, escaping, and `Plural-Forms` operations.
+@derive(Copy, Eq, Show)
+pub enum GettextError {
+    EmptyInput,
+    InvalidUtf8 { offset: u64 },
+    InvalidPoSyntax { line: u64, offset: u64 },
+    UnterminatedString { line: u64, offset: u64 },
+    UnescapedQuote { line: u64, offset: u64 },
+    InvalidEscape { line: u64, offset: u64 },
+    MissingMsgstr { line: u64 },
+    MissingPluralMsgstr { line: u64 },
+    InvalidPluralIndex { line: u64, offset: u64 },
+    InvalidPreviousContinuation { line: u64 },
+    UnknownPreviousKeyword { line: u64 },
+    InvalidMoMagic { raw_le: u32 },
+    UnsupportedMoRevision { major: u16, minor: u16 },
+    TruncatedMo { needed: u64, available: u64 },
+    InvalidMoOffset { offset: u64, len: u64, total: u64 },
+    MissingMoNulTerminator { offset: u64 },
+    InvalidMoHashTable { size: u32, offset: u32 },
+    InvalidPluralHeader { offset: u64 },
+    InvalidPluralExpr { offset: u64 },
+    PluralDepthExceeded { limit: u64 },
+    PluralDivisionByZero { offset: u64 },
+    BufferTooSmall { needed: u64, capacity: u64 },
+}
+
+/// Byte offset associated with a `GettextError` (`0` when not offset-specific).
+pub fn GettextError.offset(e: GettextError) -> u64 {
+    match e {
+        .EmptyInput => 0u64,
+        .InvalidUtf8 { offset } => offset,
+        .InvalidPoSyntax { offset, .. } => offset,
+        .UnterminatedString { offset, .. } => offset,
+        .UnescapedQuote { offset, .. } => offset,
+        .InvalidEscape { offset, .. } => offset,
+        .MissingMsgstr { .. } => 0u64,
+        .MissingPluralMsgstr { .. } => 0u64,
+        .InvalidPluralIndex { offset, .. } => offset,
+        .InvalidPreviousContinuation { .. } => 0u64,
+        .UnknownPreviousKeyword { .. } => 0u64,
+        .InvalidMoMagic { .. } => 0u64,
+        .UnsupportedMoRevision { .. } => 4u64,
+        .TruncatedMo { .. } => 0u64,
+        .InvalidMoOffset { offset, .. } => offset,
+        .MissingMoNulTerminator { offset } => offset,
+        .InvalidMoHashTable { offset, .. } => offset.to_u64(),
+        .InvalidPluralHeader { offset } => offset,
+        .InvalidPluralExpr { offset } => offset,
+        .PluralDepthExceeded { .. } => 0u64,
+        .PluralDivisionByZero { offset } => offset,
+        .BufferTooSmall { .. } => 0u64,
+    }
+}
+
+/// Byte-for-byte equality between two byte slices without allocating.
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Byte-for-byte equality between a byte slice and a `str`.
+@inline
+pub fn bytes_eq_str(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    bytes_eq(a, b)
+}
+
+/// True iff `b` is an ASCII whitespace byte (` `, `\t`, `\r`, `\n`, `\x0b`, `\x0c`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 11u8 || b == 12u8
+}
+
+/// True iff `b` is horizontal ASCII whitespace (` ` or `\t`).
+@inline(always)
+pub fn is_horiz_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Trim leading and trailing ASCII whitespace from `[start, end)` within `data`.
+@inline
+pub fn trim_ascii_span(data: [u8], start: u64, end: u64) -> Span {
+    let n: u64 = data.len()
+    let a: u64 = if start <= n { start } else { n }
+    let b: u64 = if end <= n { end } else { n }
+    while a < b && is_ascii_ws(data[a]) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(data[b - 1u64]) {
+        b -= 1u64
+    }
+    Span.new(a, b)
+}
+
+/// Read an unsigned 32-bit little-endian integer at `pos`.
+@inline(always)
+pub fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+/// Read an unsigned 32-bit big-endian integer at `pos`.
+@inline(always)
+pub fn read_u32_be(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 24u32)
+        | (data[pos + 1u64].to_u32() << 16u32)
+        | (data[pos + 2u64].to_u32() << 8u32)
+        | data[pos + 3u64].to_u32()
+}
+
+/// Read an unsigned 32-bit integer at `pos` using `order`.
+@inline(always)
+pub fn read_u32_order(data: [u8], pos: u64, order: ByteOrder) -> u32 {
+    match order {
+        .LittleEndian => read_u32_le(data, pos),
+        .BigEndian => read_u32_be(data, pos),
+    }
+}
+
+/// Push an unsigned 32-bit integer using `order` into a `std.bytes.Bytes` buffer.
+@inline(always)
+pub fn push_u32_order(mut out: std.bytes.Bytes, v: u32, order: ByteOrder) {
+    match order {
+        .LittleEndian => out.push_u32_le(v),
+        .BigEndian => out.push_u32_be(v),
+    }
+}
+
+/// Convert a byte slice to an owned UTF-8 `str`, mapping malformed UTF-8 to `GettextError.InvalidUtf8`.
+pub fn bytes_to_str(raw: [u8], base_offset: u64) -> str fails { GettextError } {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { at } => fail GettextError.InvalidUtf8 { offset: base_offset + at },
+    }
+}
+
+/// Key-value header pair parsed from the GNU gettext `msgid ""` metadata entry.
+@derive(Eq, Show)
+pub struct PoHeaderPair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Construct a `PoHeaderPair`.
+pub fn PoHeaderPair.new(move key: str, move value: str) -> PoHeaderPair {
+    PoHeaderPair { key: move key, value: move value }
+}
+
+/// Clone a `PoHeaderPair`.
+pub fn PoHeaderPair.clone_pair(p: PoHeaderPair) -> PoHeaderPair {
+    PoHeaderPair { key: p.key.clone(), value: p.value.clone() }
+}

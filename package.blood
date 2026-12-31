@@ -1,0 +1,13 @@
+/// Pure Blood GNU gettext Portable Object (`.po`) and binary Machine Object (`.mo`)
+/// codec: zero-allocation streaming `.po` parser (`PoStream` / `PoEntryIter`), full owned
+/// `PoCatalog` AST and canonical `PoWriter`, zero-copy/zero-alloc `.mo` reader (`MoView`)
+/// with O(log N) binary search and GNU PJW hash table lookup, canonical LE/BE `MoWriter`,
+/// and zero-allocation `Plural-Forms` C-expression evaluator.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "gettext_po_mo"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

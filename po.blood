@@ -1,0 +1,1457 @@
+/// GNU gettext Portable Object (`.po`) zero-allocation streaming parser
+/// (`PoStream` & `PoEntryIter`), owned catalog AST (`PoCatalog`, `PoEntry`),
+/// and canonical round-trip `PoWriter`.
+namespace gettext_po_mo
+
+/// Field kind for `.po` quoted string declarations and continuation lines.
+@derive(Copy, Eq, Show)
+pub enum PoFieldKind {
+    Msgctxt,
+    Msgid,
+    MsgidPlural,
+    Msgstr,
+    MsgstrPlural,
+    PrevMsgctxt,
+    PrevMsgid,
+    PrevMsgidPlural,
+}
+
+/// Zero-allocation event yielded by `PoStream.next`.
+@derive(Copy, Eq, Show)
+pub enum PoEvent {
+    /// Leading file header comment (`# ...`) appearing before any entry.
+    HeaderComment { text: Span },
+    /// Start of a message entry (including the `msgid ""` metadata entry).
+    EntryStart { line: u64, obsolete: bool },
+    /// Translator comment (`# ...`) attached to the current entry.
+    TranslatorComment { text: Span },
+    /// Extracted / developer comment (`#. ...`) attached to the current entry.
+    ExtractedComment { text: Span },
+    /// Source reference (`#: file:line`) parsed into file and optional numeric line spans.
+    Occurrence { file: Span, line_num: Span },
+    /// Single trimmed flag from a `#, flag1, flag2` directive.
+    Flag { name: Span },
+    /// Beginning of a field (`msgctxt`, `msgid`, `msgid_plural`, `msgstr`, `msgstr[N]`, or `#| ...`).
+    FieldStart { kind: PoFieldKind, plural_index: u32 },
+    /// Raw (still-escaped) inner slice of one double-quoted literal line belonging to `kind`.
+    StringChunk { kind: PoFieldKind, plural_index: u32, raw_inner: Span, line: u64 },
+    /// End of the current message entry.
+    EntryEnd { obsolete: bool },
+}
+
+/// Internal parser state for `PoStream` (matches GNU gettext / `rspolib` state machine).
+@derive(Copy, Eq, Show)
+priv enum PoState {
+    Start,
+    Header,
+    TranslatorComment,
+    ExtractedComment,
+    Occurrence,
+    Flags,
+    PrevMsgctxt,
+    PrevMsgid,
+    PrevMsgidPlural,
+    Msgctxt,
+    Msgid,
+    MsgidPlural,
+    Msgstr,
+    MsgstrPlural,
+}
+
+priv const F_IN_ENTRY: u8 = 1u8
+priv const F_OBSOLETE: u8 = 2u8
+priv const F_SEEN_MSGID: u8 = 4u8
+priv const F_MSGID_NON_EMPTY: u8 = 8u8
+priv const F_SEEN_PLURAL: u8 = 16u8
+priv const F_SEEN_MSGSTR: u8 = 32u8
+priv const F_SEEN_MSGSTR_PLURAL: u8 = 64u8
+priv const F_EOF_DONE: u8 = 128u8
+
+/// Compact 40-byte zero-allocation SIMD-accelerated streaming `.po` parser (`@derive(Copy)`).
+/// Proven `@budget(max_heap_allocs: 0)` over borrowed `[u8]`.
+@derive(Copy, Eq, Show)
+pub struct PoStream {
+    pub pos: u64,
+    priv sub_pos: u64,
+    priv sub_end: u64,
+    pub line: u32,
+    priv pending_line: u32,
+    priv plural_index: u32,
+    priv state: PoState,
+    priv sub_mode: u8,
+    priv flags: u8,
+    priv pending_kind: PoFieldKind,
+}
+
+/// Create a `PoStream` starting at byte 0 of `data` (automatically skips a UTF-8 BOM if present).
+pub fn PoStream.new(data: [u8]) -> PoStream {
+    let start: u64 = if data.len() >= 3u64
+        && data[0u64] == 0xEFu8
+        && data[1u64] == 0xBBu8
+        && data[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    PoStream {
+        pos: start,
+        sub_pos: 0u64,
+        sub_end: 0u64,
+        line: 0u32,
+        pending_line: 0u32,
+        plural_index: 0u32,
+        state: .Start,
+        sub_mode: 0u8,
+        flags: 0u8,
+        pending_kind: .Msgid,
+    }
+}
+
+/// Create a `PoStream` focused on a single entry sub-slice (starts past `Header` state so `#` is a translator comment).
+pub fn PoStream.for_entry_slice(data: [u8]) -> PoStream {
+    let st: PoStream = PoStream.new(data)
+    st.state = .TranslatorComment
+    st
+}
+
+@inline(always)
+priv fn has_flag_bit(st: PoStream, bit: u8) -> bool {
+    (st.flags & bit) != 0u8
+}
+
+@inline(always)
+priv fn set_flag_bit(mut st: PoStream, bit: u8) {
+    st.flags = st.flags | bit
+}
+
+@inline(always)
+priv fn clear_flag_bit(mut st: PoStream, bit: u8) {
+    st.flags = st.flags & (255u8 ^ bit)
+}
+
+@inline
+priv fn validate_quoted_literal(data: [u8], start: u64, end: u64, line: u64) -> Span fails { GettextError } {
+    if end < start + 2u64 || data[start] != 34u8 || data[end - 1u64] != 34u8 {
+        fail GettextError.UnterminatedString { line: line, offset: start }
+    }
+    let inner_start: u64 = start + 1u64
+    let inner_end: u64 = end - 1u64
+    let p: u64 = inner_start
+    while p < inner_end {
+        let hit: u64 = std.bytes.find_byte2(data, p, inner_end, 34u8, 92u8)
+        if hit >= inner_end {
+            break
+        }
+        if data[hit] == 92u8 { // '\\'
+            if hit + 1u64 >= inner_end {
+                fail GettextError.UnterminatedString { line: line, offset: hit }
+            }
+            p = hit + 2u64
+        } else {
+            fail GettextError.UnescapedQuote { line: line, offset: hit }
+        }
+    }
+    Span.new(inner_start, inner_end)
+}
+
+@inline
+priv fn is_entry_closable(st: PoStream) -> bool {
+    has_flag_bit(st, F_IN_ENTRY)
+        && (has_flag_bit(st, F_SEEN_MSGSTR) || has_flag_bit(st, F_SEEN_MSGSTR_PLURAL))
+}
+
+priv fn validate_entry_complete(st: PoStream, line: u64) fails { GettextError } {
+    if !has_flag_bit(st, F_SEEN_MSGID) {
+        return
+    }
+    if !has_flag_bit(st, F_SEEN_PLURAL) && !has_flag_bit(st, F_SEEN_MSGSTR) {
+        fail GettextError.MissingMsgstr { line: line }
+    }
+    if has_flag_bit(st, F_SEEN_PLURAL) && !has_flag_bit(st, F_SEEN_MSGSTR_PLURAL) {
+        fail GettextError.MissingPluralMsgstr { line: line }
+    }
+}
+
+priv fn reset_entry_flags(mut st: PoStream) {
+    st.flags = st.flags & F_EOF_DONE
+    st.plural_index = 0u32
+}
+
+priv fn parse_plural_bracket(data: [u8], start: u64, end: u64, line: u64) -> (u32, u64) fails { GettextError } {
+    let p: u64 = start + 7u64
+    let close_b: u64 = std.bytes.find_byte(data, p, end, 93u8) // ']'
+    if close_b >= end || close_b == p {
+        fail GettextError.InvalidPluralIndex { line: line, offset: p }
+    }
+    let idx: u64 = 0u64
+    let i: u64 = p
+    while i < close_b {
+        let b: u8 = data[i]
+        if b < 48u8 || b > 57u8 {
+            fail GettextError.InvalidPluralIndex { line: line, offset: i }
+        }
+        idx = idx * 10u64 + (b - 48u8).to_u64()
+        if idx > 1024u64 {
+            fail GettextError.InvalidPluralIndex { line: line, offset: p }
+        }
+        i += 1u64
+    }
+    (idx.to_u32(), close_b + 1u64)
+}
+
+priv fn starts_with_bytes(data: [u8], start: u64, end: u64, lit: str) -> bool {
+    let b: [u8] = lit
+    let m: u64 = b.len()
+    if end - start < m {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < m {
+        if data[start + i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_occurrence_next(mut st: PoStream, data: [u8]) -> Option<PoEvent> {
+    let p: u64 = st.sub_pos
+    let end: u64 = st.sub_end
+    while p < end && is_ascii_ws(data[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        st.sub_mode = 0u8
+        return .None
+    }
+    let tok_start: u64 = p
+    while p < end && !is_ascii_ws(data[p]) {
+        p += 1u64
+    }
+    let tok_end: u64 = p
+    st.sub_pos = p
+    let colon: u64 = std.bytes.find_byte(data, tok_start, tok_end, 58u8) // ':'
+    if colon < tok_end {
+        let all_digits: bool = true
+        let k: u64 = colon + 1u64
+        while k < tok_end {
+            if data[k] < 48u8 || data[k] > 57u8 {
+                all_digits = false
+                break
+            }
+            k += 1u64
+        }
+        if all_digits {
+            return .Some(.Occurrence {
+                file: Span.new(tok_start, colon),
+                line_num: Span.new(colon + 1u64, tok_end),
+            })
+        }
+    }
+    .Some(.Occurrence {
+        file: Span.new(tok_start, tok_end),
+        line_num: Span.EMPTY,
+    })
+}
+
+priv fn parse_flag_next(mut st: PoStream, data: [u8]) -> Option<PoEvent> {
+    let p: u64 = st.sub_pos
+    let end: u64 = st.sub_end
+    while p < end {
+        let comma: u64 = std.bytes.find_byte(data, p, end, 44u8) // ','
+        let sp: Span = trim_ascii_span(data, p, comma)
+        p = if comma < end { comma + 1u64 } else { end }
+        st.sub_pos = p
+        if !sp.is_empty() {
+            return .Some(.Flag { name: sp })
+        }
+    }
+    st.sub_mode = 0u8
+    .None
+}
+
+priv fn field_kind_for_state(state: PoState) -> Option<PoFieldKind> {
+    match state {
+        .Msgctxt => .Some(.Msgctxt),
+        .Msgid => .Some(.Msgid),
+        .MsgidPlural => .Some(.MsgidPlural),
+        .Msgstr => .Some(.Msgstr),
+        .MsgstrPlural => .Some(.MsgstrPlural),
+        .PrevMsgctxt => .Some(.PrevMsgctxt),
+        .PrevMsgid => .Some(.PrevMsgid),
+        .PrevMsgidPlural => .Some(.PrevMsgidPlural),
+        _ => .None,
+    }
+}
+
+priv fn defer_close_entry(mut st: PoStream, ls: u64, le: u64, line_no: u64) -> Option<PoEvent> {
+    let was_obs: bool = has_flag_bit(st, F_OBSOLETE)
+    reset_entry_flags(mut st)
+    st.sub_mode = 3u8
+    st.sub_pos = ls
+    st.sub_end = le
+    st.pending_line = line_no.to_u32()
+    .Some(.EntryEnd { obsolete: was_obs })
+}
+
+priv fn defer_open_entry(mut st: PoStream, ls: u64, le: u64, line_no: u64, obs: bool) -> Option<PoEvent> {
+    set_flag_bit(mut st, F_IN_ENTRY)
+    if obs {
+        set_flag_bit(mut st, F_OBSOLETE)
+    }
+    st.sub_mode = 4u8
+    st.sub_pos = ls
+    st.sub_end = le
+    st.pending_line = line_no.to_u32()
+    .Some(.EntryStart { line: line_no, obsolete: obs })
+}
+
+priv fn emit_field_and_defer_chunk(
+    mut st: PoStream,
+    kind: PoFieldKind,
+    pidx: u32,
+    inner: Span,
+    line_no: u64,
+) -> Option<PoEvent> {
+    st.sub_mode = 5u8
+    st.pending_kind = kind
+    st.plural_index = pidx
+    st.sub_pos = inner.start
+    st.sub_end = inner.end
+    st.pending_line = line_no.to_u32()
+    .Some(.FieldStart { kind: kind, plural_index: pidx })
+}
+
+/// Process a single already-trimmed non-empty line `[ls, le)`.
+priv fn process_po_line(mut st: PoStream, data: [u8], ls: u64, le: u64, line_no: u64) -> Option<PoEvent> fails { GettextError } {
+    let line_obsolete: bool = false
+    let cur_s: u64 = ls
+    let cur_e: u64 = le
+    if cur_e - cur_s >= 2u64 && data[cur_s] == 35u8 && data[cur_s + 1u64] == 126u8 { // "#~"
+        if cur_e - cur_s >= 3u64 && data[cur_s + 2u64] == 124u8 { // "#~|"
+            return .None
+        }
+        if cur_e - cur_s == 2u64 {
+            return .None
+        }
+        if is_ascii_ws(data[cur_s + 2u64]) {
+            line_obsolete = true
+            let trimmed: Span = trim_ascii_span(data, cur_s + 2u64, cur_e)
+            if trimmed.is_empty() {
+                return .None
+            }
+            cur_s = trimmed.start
+            cur_e = trimmed.end
+        }
+    }
+
+    let first: u8 = data[cur_s]
+
+    // 1. Continuation line starting with '"'
+    if first == 34u8 {
+        let .Some(kind) = field_kind_for_state(st.state) else {
+            fail GettextError.InvalidPoSyntax { line: line_no, offset: cur_s }
+        }
+        let inner: Span = validate_quoted_literal(data, cur_s, cur_e, line_no)?
+        if kind == .Msgid && !inner.is_empty() {
+            set_flag_bit(mut st, F_MSGID_NON_EMPTY)
+        }
+        return .Some(.StringChunk {
+            kind: kind,
+            plural_index: st.plural_index,
+            raw_inner: inner,
+            line: line_no,
+        })
+    }
+
+    // 2. Comment / directive lines starting with '#' (when not stripped as obsolete)
+    if first == 35u8 && !line_obsolete {
+        let rem_len: u64 = cur_e - cur_s
+        if rem_len == 1u64 {
+            if st.state == .Start || st.state == .Header {
+                st.state = .Header
+                return .Some(.HeaderComment { text: Span.new(cur_e, cur_e) })
+            }
+            if is_entry_closable(st) {
+                return defer_close_entry(mut st, ls, le, line_no)
+            }
+            if !has_flag_bit(st, F_IN_ENTRY) {
+                return defer_open_entry(mut st, ls, le, line_no, false)
+            }
+            st.state = .TranslatorComment
+            return .Some(.TranslatorComment { text: Span.new(cur_e, cur_e) })
+        }
+
+        let second: u8 = data[cur_s + 1u64]
+
+        // "#." extracted comment
+        if second == 46u8 && (rem_len == 2u64 || is_ascii_ws(data[cur_s + 2u64])) {
+            if is_entry_closable(st) {
+                return defer_close_entry(mut st, ls, le, line_no)
+            }
+            if rem_len <= 2u64 {
+                return .None
+            }
+            if !has_flag_bit(st, F_IN_ENTRY) {
+                return defer_open_entry(mut st, ls, le, line_no, false)
+            }
+            st.state = .ExtractedComment
+            let txt_start: u64 = if rem_len > 3u64 && data[cur_s + 2u64] == 32u8 {
+                cur_s + 3u64
+            } else {
+                cur_s + 2u64
+            }
+            return .Some(.ExtractedComment { text: Span.new(txt_start, cur_e) })
+        }
+
+        // "#:" occurrences
+        if second == 58u8 && (rem_len == 2u64 || is_ascii_ws(data[cur_s + 2u64])) {
+            if is_entry_closable(st) {
+                return defer_close_entry(mut st, ls, le, line_no)
+            }
+            if rem_len <= 2u64 {
+                return .None
+            }
+            if !has_flag_bit(st, F_IN_ENTRY) {
+                return defer_open_entry(mut st, ls, le, line_no, false)
+            }
+            st.state = .Occurrence
+            st.sub_mode = 1u8
+            st.sub_pos = cur_s + 2u64
+            st.sub_end = cur_e
+            return parse_occurrence_next(mut st, data)
+        }
+
+        // "#," flags
+        if second == 44u8 && (rem_len == 2u64 || is_ascii_ws(data[cur_s + 2u64])) {
+            if is_entry_closable(st) {
+                return defer_close_entry(mut st, ls, le, line_no)
+            }
+            if rem_len <= 2u64 {
+                return .None
+            }
+            if !has_flag_bit(st, F_IN_ENTRY) {
+                return defer_open_entry(mut st, ls, le, line_no, false)
+            }
+            st.state = .Flags
+            st.sub_mode = 2u8
+            st.sub_pos = cur_s + 2u64
+            st.sub_end = cur_e
+            return parse_flag_next(mut st, data)
+        }
+
+        // "#|" previous values
+        if second == 124u8 && (rem_len == 2u64 || is_ascii_ws(data[cur_s + 2u64])) {
+            if is_entry_closable(st) {
+                return defer_close_entry(mut st, ls, le, line_no)
+            }
+            let after: Span = trim_ascii_span(data, cur_s + 2u64, cur_e)
+            if after.is_empty() {
+                fail GettextError.InvalidPoSyntax { line: line_no, offset: cur_s + 2u64 }
+            }
+            if data[after.start] == 34u8 {
+                let prev_kind: PoFieldKind = match st.state {
+                    .PrevMsgctxt => .PrevMsgctxt,
+                    .PrevMsgid => .PrevMsgid,
+                    .PrevMsgidPlural => .PrevMsgidPlural,
+                    _ => fail GettextError.InvalidPreviousContinuation { line: line_no },
+                }
+                let inner: Span = validate_quoted_literal(data, after.start, after.end, line_no)?
+                return .Some(.StringChunk {
+                    kind: prev_kind,
+                    plural_index: 0u32,
+                    raw_inner: inner,
+                    line: line_no,
+                })
+            }
+            if !has_flag_bit(st, F_IN_ENTRY) {
+                return defer_open_entry(mut st, ls, le, line_no, false)
+            }
+            let (pkind, pstate, kw_len): (PoFieldKind, PoState, u64) =
+                if starts_with_bytes(data, after.start, after.end, "msgid_plural")
+                    && (after.end - after.start > 12u64) && is_ascii_ws(data[after.start + 12u64])
+                {
+                    (.PrevMsgidPlural, .PrevMsgidPlural, 12u64)
+                } else if starts_with_bytes(data, after.start, after.end, "msgctxt")
+                    && (after.end - after.start > 7u64) && is_ascii_ws(data[after.start + 7u64])
+                {
+                    (.PrevMsgctxt, .PrevMsgctxt, 7u64)
+                } else if starts_with_bytes(data, after.start, after.end, "msgid")
+                    && (after.end - after.start > 5u64) && is_ascii_ws(data[after.start + 5u64])
+                {
+                    (.PrevMsgid, .PrevMsgid, 5u64)
+                } else {
+                    fail GettextError.UnknownPreviousKeyword { line: line_no }
+                }
+            let lit: Span = trim_ascii_span(data, after.start + kw_len, after.end)
+            let inner: Span = validate_quoted_literal(data, lit.start, lit.end, line_no)?
+            st.state = pstate
+            return emit_field_and_defer_chunk(mut st, pkind, 0u32, inner, line_no)
+        }
+
+        // Translator / header comment ("# ..." or "##...")
+        if is_ascii_ws(second) || second == 35u8 {
+            if st.state == .Start || st.state == .Header {
+                st.state = .Header
+                let hs: u64 = if rem_len > 2u64 && data[cur_s + 1u64] == 32u8 {
+                    cur_s + 2u64
+                } else if second == 35u8 {
+                    let p: u64 = cur_s
+                    while p < cur_e && data[p] == 35u8 { p += 1u64 }
+                    if p < cur_e && data[p] == 32u8 { p += 1u64 }
+                    p
+                } else {
+                    cur_s + 1u64
+                }
+                return .Some(.HeaderComment { text: Span.new(hs, cur_e) })
+            }
+            if is_entry_closable(st) {
+                return defer_close_entry(mut st, ls, le, line_no)
+            }
+            if !has_flag_bit(st, F_IN_ENTRY) {
+                return defer_open_entry(mut st, ls, le, line_no, false)
+            }
+            st.state = .TranslatorComment
+            let ts: u64 = cur_s
+            while ts < cur_e && data[ts] == 35u8 {
+                ts += 1u64
+            }
+            if ts < cur_e && data[ts] == 32u8 {
+                ts += 1u64
+            }
+            return .Some(.TranslatorComment { text: Span.new(ts, cur_e) })
+        }
+
+        fail GettextError.InvalidPoSyntax { line: line_no, offset: cur_s }
+    }
+
+    // 3. Keywords: msgctxt, msgid_plural, msgid, msgstr[N], msgstr
+    let rem: u64 = cur_e - cur_s
+
+    // msgctxt "..."
+    if rem > 7u64 && starts_with_bytes(data, cur_s, cur_e, "msgctxt") && is_ascii_ws(data[cur_s + 7u64]) {
+        if has_flag_bit(st, F_SEEN_MSGID) {
+            validate_entry_complete(st, line_no)?
+            return defer_close_entry(mut st, ls, le, line_no)
+        }
+        if !has_flag_bit(st, F_IN_ENTRY) {
+            return defer_open_entry(mut st, ls, le, line_no, line_obsolete)
+        }
+        if line_obsolete {
+            set_flag_bit(mut st, F_OBSOLETE)
+        }
+        let lit: Span = trim_ascii_span(data, cur_s + 7u64, cur_e)
+        let inner: Span = validate_quoted_literal(data, lit.start, lit.end, line_no)?
+        st.state = .Msgctxt
+        return emit_field_and_defer_chunk(mut st, .Msgctxt, 0u32, inner, line_no)
+    }
+
+    // msgid_plural "..."
+    if rem > 12u64 && starts_with_bytes(data, cur_s, cur_e, "msgid_plural") && is_ascii_ws(data[cur_s + 12u64]) {
+        if !has_flag_bit(st, F_SEEN_MSGID) {
+            fail GettextError.InvalidPoSyntax { line: line_no, offset: cur_s }
+        }
+        let lit: Span = trim_ascii_span(data, cur_s + 12u64, cur_e)
+        let inner: Span = validate_quoted_literal(data, lit.start, lit.end, line_no)?
+        set_flag_bit(mut st, F_SEEN_PLURAL)
+        st.state = .MsgidPlural
+        return emit_field_and_defer_chunk(mut st, .MsgidPlural, 0u32, inner, line_no)
+    }
+
+    // msgid "..."
+    if rem > 5u64 && starts_with_bytes(data, cur_s, cur_e, "msgid") && is_ascii_ws(data[cur_s + 5u64]) {
+        if has_flag_bit(st, F_SEEN_MSGID) {
+            validate_entry_complete(st, line_no)?
+            return defer_close_entry(mut st, ls, le, line_no)
+        }
+        if !has_flag_bit(st, F_IN_ENTRY) {
+            return defer_open_entry(mut st, ls, le, line_no, line_obsolete)
+        }
+        if line_obsolete {
+            set_flag_bit(mut st, F_OBSOLETE)
+        } else {
+            clear_flag_bit(mut st, F_OBSOLETE)
+        }
+        let lit: Span = trim_ascii_span(data, cur_s + 5u64, cur_e)
+        let inner: Span = validate_quoted_literal(data, lit.start, lit.end, line_no)?
+        set_flag_bit(mut st, F_SEEN_MSGID)
+        if !inner.is_empty() {
+            set_flag_bit(mut st, F_MSGID_NON_EMPTY)
+        }
+        st.state = .Msgid
+        return emit_field_and_defer_chunk(mut st, .Msgid, 0u32, inner, line_no)
+    }
+
+    // msgstr[N] "..."
+    if rem > 7u64 && starts_with_bytes(data, cur_s, cur_e, "msgstr[") {
+        if !has_flag_bit(st, F_SEEN_MSGID) {
+            fail GettextError.InvalidPoSyntax { line: line_no, offset: cur_s }
+        }
+        let (pidx, after_bracket) = parse_plural_bracket(data, cur_s, cur_e, line_no)?
+        let lit: Span = trim_ascii_span(data, after_bracket, cur_e)
+        let inner: Span = validate_quoted_literal(data, lit.start, lit.end, line_no)?
+        set_flag_bit(mut st, F_SEEN_MSGSTR_PLURAL)
+        st.state = .MsgstrPlural
+        return emit_field_and_defer_chunk(mut st, .MsgstrPlural, pidx, inner, line_no)
+    }
+
+    // msgstr "..."
+    if rem > 6u64 && starts_with_bytes(data, cur_s, cur_e, "msgstr") && is_ascii_ws(data[cur_s + 6u64]) {
+        if !has_flag_bit(st, F_SEEN_MSGID) {
+            fail GettextError.InvalidPoSyntax { line: line_no, offset: cur_s }
+        }
+        let lit: Span = trim_ascii_span(data, cur_s + 6u64, cur_e)
+        let inner: Span = validate_quoted_literal(data, lit.start, lit.end, line_no)?
+        set_flag_bit(mut st, F_SEEN_MSGSTR)
+        st.state = .Msgstr
+        return emit_field_and_defer_chunk(mut st, .Msgstr, 0u32, inner, line_no)
+    }
+
+    fail GettextError.InvalidPoSyntax { line: line_no, offset: cur_s }
+}
+
+/// Yield the next `.po` event from `data` with zero heap allocations.
+pub fn PoStream.next(mut st: PoStream, data: [u8]) -> Option<PoEvent> fails { GettextError } {
+    loop {
+        if st.sub_mode == 1u8 {
+            if parse_occurrence_next(mut st, data) is .Some(ev) {
+                return .Some(ev)
+            }
+        } else if st.sub_mode == 2u8 {
+            if parse_flag_next(mut st, data) is .Some(ev) {
+                return .Some(ev)
+            }
+        } else if st.sub_mode == 3u8 || st.sub_mode == 4u8 {
+            st.sub_mode = 0u8
+            let ps: u64 = st.sub_pos
+            let pe: u64 = st.sub_end
+            let pl: u64 = st.pending_line.to_u64()
+            if process_po_line(mut st, data, ps, pe, pl)? is .Some(ev) {
+                return .Some(ev)
+            }
+        } else if st.sub_mode == 5u8 {
+            st.sub_mode = 0u8
+            return .Some(.StringChunk {
+                kind: st.pending_kind,
+                plural_index: st.plural_index,
+                raw_inner: Span.new(st.sub_pos, st.sub_end),
+                line: st.pending_line.to_u64(),
+            })
+        } else if st.sub_mode == 6u8 {
+            return .None
+        }
+
+        let n: u64 = data.len()
+        if st.pos >= n {
+            if !has_flag_bit(st, F_EOF_DONE) {
+                set_flag_bit(mut st, F_EOF_DONE)
+                if has_flag_bit(st, F_IN_ENTRY) && has_flag_bit(st, F_SEEN_MSGID) {
+                    if has_flag_bit(st, F_MSGID_NON_EMPTY) {
+                        validate_entry_complete(st, st.line.to_u64())?
+                    }
+                    if has_flag_bit(st, F_SEEN_MSGSTR) || has_flag_bit(st, F_SEEN_MSGSTR_PLURAL) {
+                        let was_obs: bool = has_flag_bit(st, F_OBSOLETE)
+                        reset_entry_flags(mut st)
+                        st.sub_mode = 6u8
+                        return .Some(.EntryEnd { obsolete: was_obs })
+                    }
+                }
+            }
+            st.sub_mode = 6u8
+            return .None
+        }
+
+        // Scan next line using SIMD find_byte('\n')
+        let line_start: u64 = st.pos
+        let nl: u64 = std.bytes.find_byte(data, line_start, n, 10u8)
+        let line_end: u64 = if nl > line_start && data[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        st.pos = if nl < n { nl + 1u64 } else { n }
+        st.line += 1u32
+
+        let trimmed: Span = trim_ascii_span(data, line_start, line_end)
+        if trimmed.is_empty() {
+            continue
+        }
+        if process_po_line(mut st, data, trimmed.start, trimmed.end, st.line.to_u64())? is .Some(ev) {
+            return .Some(ev)
+        }
+    }
+}
+
+/// Compact 56-byte zero-allocation summary of a single `.po` entry yielded by `PoEntryIter` (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct PoEntrySpan {
+    pub raw_entry_span: Span,
+    pub first_msgid: Span,
+    pub start_line: u32,
+    pub flag_count: u32,
+    pub occurrence_count: u32,
+    pub plural_form_count: u32,
+    pub obsolete: bool,
+    pub has_msgctxt: bool,
+    pub is_plural: bool,
+    pub is_header_entry: bool,
+    pub has_msgstr: bool,
+}
+
+/// Compact 40-byte zero-allocation entry-by-entry `.po` iterator (`@derive(Copy)`).
+/// Proven `@budget(max_heap_allocs: 0)` over borrowed `[u8]`.
+@derive(Copy, Eq, Show)
+pub struct PoEntryIter {
+    pub stream: PoStream,
+}
+
+/// Construct a `PoEntryIter` over `data`.
+pub fn PoEntryIter.new(data: [u8]) -> PoEntryIter {
+    PoEntryIter { stream: PoStream.new(data) }
+}
+
+/// Advance to the next `.po` entry summary without allocating on the heap.
+pub fn PoEntryIter.next(mut it: PoEntryIter, data: [u8]) -> Option<PoEntrySpan> fails { GettextError } {
+    let active: bool = false
+    let entry_start_pos: u64 = 0u64
+    let start_line: u32 = 0u32
+    let has_msgctxt: bool = false
+    let is_plural: bool = false
+    let has_msgstr: bool = false
+    let msgid_len: u64 = 0u64
+    let flag_count: u32 = 0u32
+    let occ_count: u32 = 0u32
+    let plural_count: u32 = 0u32
+    let first_msgid: Span = Span.EMPTY
+    let seen_id_chunk: bool = false
+
+    loop {
+        let before_pos: u64 = it.stream.pos
+        let .Some(ev) = it.stream.next(data)? else {
+            return .None
+        }
+        match ev {
+            .HeaderComment { .. } => {},
+            .EntryStart { line, .. } => {
+                active = true
+                entry_start_pos = if it.stream.sub_mode == 4u8 && it.stream.sub_pos < before_pos {
+                    it.stream.sub_pos
+                } else {
+                    before_pos
+                }
+                start_line = line.to_u32()
+            },
+            .TranslatorComment { .. } | .ExtractedComment { .. } => {},
+            .Occurrence { .. } => {
+                occ_count += 1u32
+            },
+            .Flag { .. } => {
+                flag_count += 1u32
+            },
+            .FieldStart { kind, .. } => {
+                match kind {
+                    .Msgctxt => { has_msgctxt = true },
+                    .MsgidPlural => { is_plural = true },
+                    .Msgstr => { has_msgstr = true },
+                    .MsgstrPlural => { plural_count += 1u32 },
+                    _ => {},
+                }
+            },
+            .StringChunk { kind, raw_inner, .. } => {
+                if kind == .Msgid {
+                    msgid_len += raw_inner.len()
+                    if !seen_id_chunk {
+                        first_msgid = raw_inner
+                        seen_id_chunk = true
+                    }
+                }
+            },
+            .EntryEnd { obsolete } => {
+                if active {
+                    let end_pos: u64 = if it.stream.sub_mode == 3u8 {
+                        it.stream.sub_pos
+                    } else {
+                        it.stream.pos
+                    }
+                    let safe_start: u64 = if entry_start_pos <= end_pos { entry_start_pos } else { end_pos }
+                    return .Some(PoEntrySpan {
+                        raw_entry_span: Span.new(safe_start, end_pos),
+                        first_msgid: first_msgid,
+                        start_line: start_line,
+                        flag_count: flag_count,
+                        occurrence_count: occ_count,
+                        plural_form_count: plural_count,
+                        obsolete: obsolete,
+                        has_msgctxt: has_msgctxt,
+                        is_plural: is_plural,
+                        is_header_entry: !has_msgctxt && msgid_len == 0u64,
+                        has_msgstr: has_msgstr,
+                    })
+                }
+            },
+        }
+    }
+}
+
+/// Source occurrence (`#: file:line`) in a `.po` entry.
+@derive(Eq, Show)
+pub struct PoOccurrence {
+    pub file: str,
+    pub line: str,
+}
+
+/// Construct a `PoOccurrence`.
+pub fn PoOccurrence.new(move file: str, move line: str) -> PoOccurrence {
+    PoOccurrence { file: move file, line: move line }
+}
+
+/// Owned `.po` message entry preserving all GNU gettext comments, references, flags,
+/// previous values, context, singular/plural strings, and obsolete state.
+@derive(Eq, Show)
+pub struct PoEntry {
+    pub msgctxt: Option<str>,
+    pub msgid: str,
+    pub msgid_plural: Option<str>,
+    pub msgstr: Option<str>,
+    pub msgstr_plural: Vec<str>,
+    pub translator_comments: Vec<str>,
+    pub extracted_comments: Vec<str>,
+    pub occurrences: Vec<PoOccurrence>,
+    pub flags: Vec<str>,
+    pub previous_msgctxt: Option<str>,
+    pub previous_msgid: Option<str>,
+    pub previous_msgid_plural: Option<str>,
+    pub obsolete: bool,
+    pub line: u64,
+}
+
+/// Construct an empty `PoEntry`.
+pub fn PoEntry.new(move msgid: str) -> PoEntry {
+    PoEntry {
+        msgctxt: .None,
+        msgid: move msgid,
+        msgid_plural: .None,
+        msgstr: .None,
+        msgstr_plural: [],
+        translator_comments: [],
+        extracted_comments: [],
+        occurrences: [],
+        flags: [],
+        previous_msgctxt: .None,
+        previous_msgid: .None,
+        previous_msgid_plural: .None,
+        obsolete: false,
+        line: 0u64,
+    }
+}
+
+/// True iff this entry carries the given flag (e.g., `"fuzzy"`, `"c-format"`).
+pub fn PoEntry.has_flag(e: PoEntry, flag: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = e.flags.len()
+    while i < n {
+        if e.flags[i] == flag {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True iff this entry has the `fuzzy` flag.
+pub fn PoEntry.is_fuzzy(e: PoEntry) -> bool {
+    e.has_flag("fuzzy")
+}
+
+/// True iff this entry defines a plural form (`msgid_plural` present).
+pub fn PoEntry.is_plural(e: PoEntry) -> bool {
+    e.msgid_plural.is_some()
+}
+
+/// True iff this entry is active (not obsolete, not fuzzy) and has non-empty translation(s).
+pub fn PoEntry.is_translated(e: PoEntry) -> bool {
+    if e.obsolete || e.is_fuzzy() {
+        return false
+    }
+    if e.msgid_plural.is_some() {
+        if e.msgstr_plural.is_empty() {
+            return false
+        }
+        let i: u64 = 0u64
+        let n: u64 = e.msgstr_plural.len()
+        while i < n {
+            if e.msgstr_plural[i].is_empty() {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    match e.msgstr {
+        .Some(s) => !s.is_empty(),
+        .None => false,
+    }
+}
+
+/// Join translator comments (`# ...`) with `\n`, or `.None` if absent.
+pub fn PoEntry.tcomment(e: PoEntry) -> Option<str> {
+    if e.translator_comments.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(e.translator_comments, "\n"))
+}
+
+/// Join extracted comments (`#. ...`) with `\n`, or `.None` if absent.
+pub fn PoEntry.comment(e: PoEntry) -> Option<str> {
+    if e.extracted_comments.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(e.extracted_comments, "\n"))
+}
+
+/// Owned GNU gettext `.po` catalog.
+@derive(Eq, Show)
+pub struct PoCatalog {
+    pub header_comments: Vec<str>,
+    pub metadata: Vec<PoHeaderPair>,
+    pub metadata_is_fuzzy: bool,
+    pub entries: Vec<PoEntry>,
+}
+
+/// Construct an empty `PoCatalog`.
+pub fn PoCatalog.new() -> PoCatalog {
+    PoCatalog {
+        header_comments: [],
+        metadata: [],
+        metadata_is_fuzzy: false,
+        entries: [],
+    }
+}
+
+/// Look up a metadata header value by exact key (e.g., `"Plural-Forms"`, `"Language"`).
+pub fn PoCatalog.metadata_get(cat: PoCatalog, key: str) -> Option<view str> from { cat } {
+    let i: u64 = 0u64
+    let n: u64 = cat.metadata.len()
+    while i < n {
+        if cat.metadata.get_view(i) is .Some(pair) {
+            if pair.key == key {
+                return .Some(pair.value)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Insert or replace a metadata header key-value pair.
+pub fn PoCatalog.metadata_set(mut cat: PoCatalog, move key: str, move value: str) {
+    let i: u64 = 0u64
+    let n: u64 = cat.metadata.len()
+    while i < n {
+        if cat.metadata[i].key == key {
+            let _ = std.Vec.replace(mut cat.metadata, i, PoHeaderPair {
+                key: move key,
+                value: move value,
+            }) catch {
+                std.NotFound { .. } => PoHeaderPair { key: "unreachable", value: "" },
+            }
+            return
+        }
+        i += 1u64
+    }
+    cat.metadata.push(PoHeaderPair { key: move key, value: move value })
+}
+
+/// Parse the catalog's `Plural-Forms` header (if present) and evaluate it for `n`.
+pub fn PoCatalog.plural_index(cat: PoCatalog, n: u64) -> Option<u64> fails { GettextError } {
+    let .Some(hdr) = cat.metadata_get("Plural-Forms") else {
+        return .None
+    }
+    let raw: [u8] = hdr
+    .Some(eval_plural_forms(raw, n)?)
+}
+
+/// Count translated (non-obsolete, non-fuzzy, non-empty) entries.
+pub fn PoCatalog.translated_count(cat: PoCatalog) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = cat.entries.len()
+    while i < n {
+        if cat.entries[i].is_translated() {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Count obsolete (`#~`) entries.
+pub fn PoCatalog.obsolete_count(cat: PoCatalog) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = cat.entries.len()
+    while i < n {
+        if cat.entries[i].obsolete {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Count non-obsolete fuzzy entries.
+pub fn PoCatalog.fuzzy_count(cat: PoCatalog) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = cat.entries.len()
+    while i < n {
+        if !cat.entries[i].obsolete && cat.entries[i].is_fuzzy() {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Find the first non-obsolete entry matching `(msgctxt, msgid)`.
+pub fn PoCatalog.find(cat: PoCatalog, msgctxt: Option<str>, msgid: str) -> Option<view PoEntry> from { cat } {
+    let i: u64 = 0u64
+    let n: u64 = cat.entries.len()
+    while i < n {
+        if cat.entries.get_view(i) is .Some(e) {
+            if !e.obsolete && e.msgid == msgid {
+                let ctx_match: bool = match msgctxt {
+                    .Some(want) => match e.msgctxt {
+                        .Some(got) => got == want,
+                        .None => false,
+                    },
+                    .None => e.msgctxt.is_none(),
+                }
+                if ctx_match {
+                    return .Some(e)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parse metadata `Key: Value\n` lines into `Vec<PoHeaderPair>`.
+pub fn parse_metadata_pairs(msgstr_bytes: [u8]) -> Vec<PoHeaderPair> fails { GettextError } {
+    let out: Vec<PoHeaderPair> = []
+    let pos: u64 = 0u64
+    let n: u64 = msgstr_bytes.len()
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(msgstr_bytes, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && msgstr_bytes[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        if line_end > pos {
+            let colon: u64 = std.bytes.find_byte(msgstr_bytes, pos, line_end, 58u8) // ':'
+            if colon < line_end {
+                let key_sp: Span = trim_ascii_span(msgstr_bytes, pos, colon)
+                let val_sp: Span = trim_ascii_span(msgstr_bytes, colon + 1u64, line_end)
+                if !key_sp.is_empty() {
+                    let k: str = bytes_to_str(key_sp.slice(msgstr_bytes), key_sp.start)?
+                    let v: str = bytes_to_str(val_sp.slice(msgstr_bytes), val_sp.start)?
+                    let found_idx: Option<u64> = .None
+                    let j: u64 = 0u64
+                    while j < out.len() {
+                        if out[j].key == k {
+                            found_idx = .Some(j)
+                            break
+                        }
+                        j += 1u64
+                    }
+                    match found_idx {
+                        .Some(idx) => {
+                            let merged: str = out[idx].value.clone()
+                            merged.push(v)
+                            let _ = std.Vec.replace(mut out, idx, PoHeaderPair {
+                                key: move k,
+                                value: move merged,
+                            }) catch {
+                                std.NotFound { .. } => fail GettextError.InvalidPoSyntax { line: 0u64, offset: key_sp.start },
+                            }
+                        },
+                        .None => {
+                            out.push(PoHeaderPair { key: move k, value: move v })
+                        },
+                    }
+                }
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    out
+}
+
+priv fn store_plural_form(mut forms: Vec<str>, idx: u64, move val: str, line: u64) fails { GettextError } {
+    let need: u64 = idx + 1u64
+    if forms.len() < need {
+        forms.reserve(need - forms.len())
+        while forms.len() < need {
+            forms.push("")
+        }
+    }
+    let _ = std.Vec.replace(mut forms, idx, move val) catch {
+        std.NotFound { .. } => fail GettextError.InvalidPluralIndex { line: line, offset: idx },
+    }
+}
+
+/// Parse a `.po` byte buffer into an owned `PoCatalog`.
+/// Validates UTF-8, unescapes all strings, and extracts the `msgid ""` metadata header.
+pub fn parse_po_bytes(data: [u8]) -> PoCatalog fails { GettextError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { at } => fail GettextError.InvalidUtf8 { offset: at },
+    }
+    let cat: PoCatalog = PoCatalog.new()
+    let stream: PoStream = PoStream.new(data)
+
+    let b_ctxt: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b_msgid: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b_plural: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b_msgstr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b_prev_ctxt: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b_prev_id: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b_prev_pl: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b_pform: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let cur_entry: PoEntry = PoEntry.new("")
+    let has_ctxt: bool = false
+    let has_plural: bool = false
+    let has_msgstr: bool = false
+    let has_prev_ctxt: bool = false
+    let has_prev_id: bool = false
+    let has_prev_pl: bool = false
+    let active_pform_open: bool = false
+    let active_pform_idx: u64 = 0u64
+    let seen_header_entry: bool = false
+
+    loop {
+        let .Some(ev) = stream.next(data)? else { break }
+        match ev {
+            .HeaderComment { text } => {
+                cat.header_comments.push(bytes_to_str(text.slice(data), text.start)?)
+            },
+            .EntryStart { line, obsolete } => {
+                cur_entry = PoEntry.new("")
+                cur_entry.line = line
+                cur_entry.obsolete = obsolete
+                b_ctxt.clear()
+                b_msgid.clear()
+                b_plural.clear()
+                b_msgstr.clear()
+                b_prev_ctxt.clear()
+                b_prev_id.clear()
+                b_prev_pl.clear()
+                b_pform.clear()
+                has_ctxt = false
+                has_plural = false
+                has_msgstr = false
+                has_prev_ctxt = false
+                has_prev_id = false
+                has_prev_pl = false
+                active_pform_open = false
+                active_pform_idx = 0u64
+            },
+            .TranslatorComment { text } => {
+                cur_entry.translator_comments.push(bytes_to_str(text.slice(data), text.start)?)
+            },
+            .ExtractedComment { text } => {
+                cur_entry.extracted_comments.push(bytes_to_str(text.slice(data), text.start)?)
+            },
+            .Occurrence { file, line_num } => {
+                let f: str = bytes_to_str(file.slice(data), file.start)?
+                let l: str = bytes_to_str(line_num.slice(data), line_num.start)?
+                cur_entry.occurrences.push(PoOccurrence { file: move f, line: move l })
+            },
+            .Flag { name } => {
+                cur_entry.flags.push(bytes_to_str(name.slice(data), name.start)?)
+            },
+            .FieldStart { kind, plural_index } => {
+                if active_pform_open {
+                    let s: str = bytes_to_str(b_pform.view_of(), 0u64)?
+                    store_plural_form(mut cur_entry.msgstr_plural, active_pform_idx, move s, cur_entry.line)?
+                    b_pform.clear()
+                    active_pform_open = false
+                }
+                match kind {
+                    .Msgctxt => { has_ctxt = true },
+                    .MsgidPlural => { has_plural = true },
+                    .Msgstr => { has_msgstr = true },
+                    .MsgstrPlural => {
+                        active_pform_open = true
+                        active_pform_idx = plural_index.to_u64()
+                        b_pform.clear()
+                    },
+                    .PrevMsgctxt => { has_prev_ctxt = true },
+                    .PrevMsgid => { has_prev_id = true },
+                    .PrevMsgidPlural => { has_prev_pl = true },
+                    .Msgid => {},
+                }
+            },
+            .StringChunk { kind, raw_inner, line, .. } => {
+                let raw: [u8] = raw_inner.slice(data)
+                match kind {
+                    .Msgctxt => unescape_po_into(raw, mut b_ctxt, line, raw_inner.start)?,
+                    .Msgid => unescape_po_into(raw, mut b_msgid, line, raw_inner.start)?,
+                    .MsgidPlural => unescape_po_into(raw, mut b_plural, line, raw_inner.start)?,
+                    .Msgstr => unescape_po_into(raw, mut b_msgstr, line, raw_inner.start)?,
+                    .MsgstrPlural => unescape_po_into(raw, mut b_pform, line, raw_inner.start)?,
+                    .PrevMsgctxt => unescape_po_into(raw, mut b_prev_ctxt, line, raw_inner.start)?,
+                    .PrevMsgid => unescape_po_into(raw, mut b_prev_id, line, raw_inner.start)?,
+                    .PrevMsgidPlural => unescape_po_into(raw, mut b_prev_pl, line, raw_inner.start)?,
+                }
+            },
+            .EntryEnd { obsolete } => {
+                if active_pform_open {
+                    let s: str = bytes_to_str(b_pform.view_of(), 0u64)?
+                    store_plural_form(mut cur_entry.msgstr_plural, active_pform_idx, move s, cur_entry.line)?
+                    b_pform.clear()
+                    active_pform_open = false
+                }
+                cur_entry.obsolete = obsolete
+                cur_entry.msgid = bytes_to_str(b_msgid.view_of(), 0u64)?
+                if has_ctxt {
+                    cur_entry.msgctxt = .Some(bytes_to_str(b_ctxt.view_of(), 0u64)?)
+                }
+                if has_plural {
+                    cur_entry.msgid_plural = .Some(bytes_to_str(b_plural.view_of(), 0u64)?)
+                }
+                if has_msgstr {
+                    cur_entry.msgstr = .Some(bytes_to_str(b_msgstr.view_of(), 0u64)?)
+                }
+                if has_prev_ctxt {
+                    cur_entry.previous_msgctxt = .Some(bytes_to_str(b_prev_ctxt.view_of(), 0u64)?)
+                }
+                if has_prev_id {
+                    cur_entry.previous_msgid = .Some(bytes_to_str(b_prev_id.view_of(), 0u64)?)
+                }
+                if has_prev_pl {
+                    cur_entry.previous_msgid_plural = .Some(bytes_to_str(b_prev_pl.view_of(), 0u64)?)
+                }
+
+                if !seen_header_entry && !obsolete && !has_ctxt && cur_entry.msgid.is_empty() && has_msgstr {
+                    seen_header_entry = true
+                    cat.metadata_is_fuzzy = cur_entry.is_fuzzy()
+                    cat.metadata = parse_metadata_pairs(b_msgstr.view_of())?
+                } else {
+                    let finished: PoEntry = move cur_entry
+                    cur_entry = PoEntry.new("")
+                    cat.entries.push(move finished)
+                }
+            },
+        }
+    }
+
+    cat
+}
+
+/// Parse a `.po` UTF-8 string into an owned `PoCatalog`.
+pub fn parse_po(input: str) -> PoCatalog fails { GettextError } {
+    let raw: [u8] = input
+    parse_po_bytes(raw)?
+}
+
+/// Canonical `.po` writer producing deterministic, round-trip-safe GNU gettext `.po` output.
+pub struct PoWriter {
+    pub buf: std.bytes.Bytes,
+}
+
+/// Construct a new empty `PoWriter`.
+pub fn PoWriter.new() -> PoWriter {
+    PoWriter { buf: std.bytes.Bytes.new() }
+}
+
+/// Construct a `PoWriter` with preallocated byte capacity.
+pub fn PoWriter.with_capacity(cap: u64) -> PoWriter {
+    PoWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+priv fn write_po_field(mut out: std.bytes.Bytes, prefix: str, keyword: str, value: str) {
+    let raw: [u8] = value
+    let n: u64 = raw.len()
+    let has_nl: bool = std.bytes.find_byte(raw, 0u64, n, 10u8) < n
+    if !has_nl {
+        out.push_str(prefix)
+        out.push_str(keyword)
+        out.push_str(" \"")
+        escape_po_into(raw, mut out)
+        out.push_str("\"\n")
+        return
+    }
+    out.push_str(prefix)
+    out.push_str(keyword)
+    out.push_str(" \"\"\n")
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let seg_end: u64 = if nl < n { nl + 1u64 } else { n }
+        out.push_str(prefix)
+        out.push_byte(34u8) // '"'
+        escape_po_into(raw[pos..seg_end], mut out)
+        out.push_str("\"\n")
+        pos = seg_end
+    }
+}
+
+/// Write a single `PoEntry` into this `PoWriter`.
+pub fn PoWriter.write_entry(mut w: PoWriter, e: PoEntry) {
+    let i: u64 = 0u64
+    while i < e.translator_comments.len() {
+        let tc: str = e.translator_comments[i].clone()
+        if tc.is_empty() {
+            w.buf.push_str("#\n")
+        } else {
+            w.buf.push_str("# ")
+            w.buf.push_str(tc)
+            w.buf.push_byte(10u8)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < e.extracted_comments.len() {
+        w.buf.push_str("#. ")
+        w.buf.push_str(e.extracted_comments[i])
+        w.buf.push_byte(10u8)
+        i += 1u64
+    }
+    if !e.obsolete && !e.occurrences.is_empty() {
+        w.buf.push_str("#:")
+        i = 0u64
+        while i < e.occurrences.len() {
+            w.buf.push_byte(32u8)
+            w.buf.push_str(e.occurrences[i].file)
+            if !e.occurrences[i].line.is_empty() {
+                w.buf.push_byte(58u8)
+                w.buf.push_str(e.occurrences[i].line)
+            }
+            i += 1u64
+        }
+        w.buf.push_byte(10u8)
+    }
+    if !e.flags.is_empty() {
+        w.buf.push_str("#, ")
+        i = 0u64
+        while i < e.flags.len() {
+            if i > 0u64 {
+                w.buf.push_str(", ")
+            }
+            w.buf.push_str(e.flags[i])
+            i += 1u64
+        }
+        w.buf.push_byte(10u8)
+    }
+
+    let prev_prefix: str = if e.obsolete { "#~| " } else { "#| " }
+    if e.previous_msgctxt is .Some(pc) {
+        write_po_field(mut w.buf, prev_prefix, "msgctxt", pc)
+    }
+    if e.previous_msgid is .Some(pm) {
+        write_po_field(mut w.buf, prev_prefix, "msgid", pm)
+    }
+    if e.previous_msgid_plural is .Some(pp) {
+        write_po_field(mut w.buf, prev_prefix, "msgid_plural", pp)
+    }
+
+    let line_prefix: str = if e.obsolete { "#~ " } else { "" }
+    if e.msgctxt is .Some(ctx) {
+        write_po_field(mut w.buf, line_prefix, "msgctxt", ctx)
+    }
+    write_po_field(mut w.buf, line_prefix, "msgid", e.msgid)
+    if e.msgid_plural is .Some(pl) {
+        write_po_field(mut w.buf, line_prefix, "msgid_plural", pl)
+    }
+
+    if !e.msgstr_plural.is_empty() {
+        let k: u64 = 0u64
+        let pn: u64 = e.msgstr_plural.len()
+        while k < pn {
+            let kw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+            kw.push_str("msgstr[")
+            kw.push_u64(k)
+            kw.push_byte(93u8) // ']'
+            let kw_str: str = kw.into_str_lossy()
+            write_po_field(mut w.buf, line_prefix, kw_str, e.msgstr_plural[k])
+            k += 1u64
+        }
+    } else {
+        let ms: str = match e.msgstr {
+            .Some(s) => s.clone(),
+            .None => "",
+        }
+        write_po_field(mut w.buf, line_prefix, "msgstr", ms)
+    }
+}
+
+/// Write a full `PoCatalog` (header comments, metadata entry, active entries, obsolete entries).
+pub fn PoWriter.write_catalog(mut w: PoWriter, cat: PoCatalog) {
+    let emitted_any: bool = false
+
+    let i: u64 = 0u64
+    while i < cat.header_comments.len() {
+        let hc: str = cat.header_comments[i].clone()
+        if hc.is_empty() {
+            w.buf.push_str("#\n")
+        } else {
+            w.buf.push_str("# ")
+            w.buf.push_str(hc)
+            w.buf.push_byte(10u8)
+        }
+        i += 1u64
+    }
+
+    if !cat.metadata.is_empty() || cat.metadata_is_fuzzy {
+        if cat.metadata_is_fuzzy {
+            w.buf.push_str("#, fuzzy\n")
+        }
+        w.buf.push_str("msgid \"\"\nmsgstr \"\"\n")
+        i = 0u64
+        while i < cat.metadata.len() {
+            w.buf.push_byte(34u8)
+            let kb: [u8] = cat.metadata[i].key
+            let vb: [u8] = cat.metadata[i].value
+            escape_po_into(kb, mut w.buf)
+            w.buf.push_str(": ")
+            escape_po_into(vb, mut w.buf)
+            w.buf.push_str("\\n\"\n")
+            i += 1u64
+        }
+        emitted_any = true
+    }
+
+    i = 0u64
+    while i < cat.entries.len() {
+        if !cat.entries[i].obsolete {
+            if emitted_any {
+                w.buf.push_byte(10u8)
+            }
+            w.write_entry(cat.entries[i])
+            emitted_any = true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < cat.entries.len() {
+        if cat.entries[i].obsolete {
+            if emitted_any {
+                w.buf.push_byte(10u8)
+            }
+            w.write_entry(cat.entries[i])
+            emitted_any = true
+        }
+        i += 1u64
+    }
+}
+
+/// Finish writing and return the serialized `.po` UTF-8 string.
+pub fn PoWriter.into_str(move w: PoWriter) -> str fails { GettextError } {
+    w.buf.into_str() catch {
+        std.Malformed { at } => fail GettextError.InvalidUtf8 { offset: at },
+    }
+}
+
+/// Serialize a `PoCatalog` into a canonical `.po` string.
+pub fn write_po(cat: PoCatalog) -> str fails { GettextError } {
+    let w: PoWriter = PoWriter.with_capacity(256u64 + cat.entries.len() * 64u64)
+    w.write_catalog(cat)
+    w.into_str()?
+}

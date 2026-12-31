@@ -1,0 +1,360 @@
+/// Comprehensive test suite for `Plural-Forms` C-expression parsing & evaluation
+/// across world languages (EN, PT-BR, FR, RU, PL, AR, JA, CS, LT, SL, GA), operator
+/// precedence, short-circuit safety, `@budget(max_heap_allocs: 0)` proofs, `std.Tape`
+/// property tests, and zero-trap fuzzing across all `.po`, `.mo`, and `Plural-Forms` parsers.
+namespace gettext_po_mo
+
+test "plural_english_and_germanic" {
+    let hdr: [u8] = "nplurals=2; plural=(n != 1);"
+    let pf: PluralForms = parse_plural_forms_header(hdr)?
+    assert pf.nplurals == 2u32
+    assert pf.eval(hdr, 0u64)? == 1u64
+    assert pf.eval(hdr, 1u64)? == 0u64
+    assert pf.eval(hdr, 2u64)? == 1u64
+    assert pf.eval(hdr, 100u64)? == 1u64
+}
+
+test "plural_portuguese_brazil_and_french" {
+    let hdr: [u8] = "nplurals=2; plural=(n > 1);"
+    let pf: PluralForms = parse_plural_forms_header(hdr)?
+    assert pf.nplurals == 2u32
+    assert pf.eval(hdr, 0u64)? == 0u64
+    assert pf.eval(hdr, 1u64)? == 0u64
+    assert pf.eval(hdr, 2u64)? == 1u64
+    assert pf.eval(hdr, 42u64)? == 1u64
+}
+
+test "plural_russian_three_forms" {
+    let hdr: [u8] = "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);"
+    let pf: PluralForms = parse_plural_forms_header(hdr)?
+    assert pf.nplurals == 3u32
+    assert pf.eval(hdr, 0u64)? == 2u64
+    assert pf.eval(hdr, 1u64)? == 0u64
+    assert pf.eval(hdr, 2u64)? == 1u64
+    assert pf.eval(hdr, 3u64)? == 1u64
+    assert pf.eval(hdr, 4u64)? == 1u64
+    assert pf.eval(hdr, 5u64)? == 2u64
+    assert pf.eval(hdr, 11u64)? == 2u64
+    assert pf.eval(hdr, 12u64)? == 2u64
+    assert pf.eval(hdr, 14u64)? == 2u64
+    assert pf.eval(hdr, 21u64)? == 0u64
+    assert pf.eval(hdr, 22u64)? == 1u64
+    assert pf.eval(hdr, 25u64)? == 2u64
+    assert pf.eval(hdr, 101u64)? == 0u64
+    assert pf.eval(hdr, 111u64)? == 2u64
+}
+
+test "plural_polish_three_forms" {
+    let hdr: [u8] = "nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);"
+    let pf: PluralForms = parse_plural_forms_header(hdr)?
+    assert pf.eval(hdr, 0u64)? == 2u64
+    assert pf.eval(hdr, 1u64)? == 0u64
+    assert pf.eval(hdr, 2u64)? == 1u64
+    assert pf.eval(hdr, 4u64)? == 1u64
+    assert pf.eval(hdr, 5u64)? == 2u64
+    assert pf.eval(hdr, 12u64)? == 2u64
+    assert pf.eval(hdr, 21u64)? == 2u64
+    assert pf.eval(hdr, 22u64)? == 1u64
+}
+
+test "plural_arabic_six_forms" {
+    let hdr: [u8] = "nplurals=6; plural=n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 && n%100<=99 ? 4 : 5;"
+    let pf: PluralForms = parse_plural_forms_header(hdr)?
+    assert pf.nplurals == 6u32
+    assert pf.eval(hdr, 0u64)? == 0u64
+    assert pf.eval(hdr, 1u64)? == 1u64
+    assert pf.eval(hdr, 2u64)? == 2u64
+    assert pf.eval(hdr, 3u64)? == 3u64
+    assert pf.eval(hdr, 10u64)? == 3u64
+    assert pf.eval(hdr, 11u64)? == 4u64
+    assert pf.eval(hdr, 99u64)? == 4u64
+    assert pf.eval(hdr, 100u64)? == 5u64
+    assert pf.eval(hdr, 103u64)? == 3u64
+    assert pf.eval(hdr, 111u64)? == 4u64
+    assert pf.eval(hdr, 200u64)? == 5u64
+}
+
+test "plural_japanese_and_czech" {
+    let ja: [u8] = "nplurals=1; plural=0;"
+    assert eval_plural_forms(ja, 0u64)? == 0u64
+    assert eval_plural_forms(ja, 1u64)? == 0u64
+    assert eval_plural_forms(ja, 999u64)? == 0u64
+
+    let cs: [u8] = "nplurals=3; plural=(n==1) ? 0 : (n>=2 && n<=4) ? 1 : 2;"
+    assert eval_plural_forms(cs, 0u64)? == 2u64
+    assert eval_plural_forms(cs, 1u64)? == 0u64
+    assert eval_plural_forms(cs, 2u64)? == 1u64
+    assert eval_plural_forms(cs, 4u64)? == 1u64
+    assert eval_plural_forms(cs, 5u64)? == 2u64
+}
+
+test "plural_slovenian_lithuanian_and_irish" {
+    let sl: [u8] = "nplurals=4; plural=(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3);"
+    assert eval_plural_forms(sl, 1u64)? == 0u64
+    assert eval_plural_forms(sl, 101u64)? == 0u64
+    assert eval_plural_forms(sl, 2u64)? == 1u64
+    assert eval_plural_forms(sl, 3u64)? == 2u64
+    assert eval_plural_forms(sl, 4u64)? == 2u64
+    assert eval_plural_forms(sl, 5u64)? == 3u64
+
+    let lt: [u8] = "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && (n%100<10 || n%100>=20) ? 1 : 2);"
+    assert eval_plural_forms(lt, 1u64)? == 0u64
+    assert eval_plural_forms(lt, 2u64)? == 1u64
+    assert eval_plural_forms(lt, 10u64)? == 2u64
+    assert eval_plural_forms(lt, 11u64)? == 2u64
+    assert eval_plural_forms(lt, 22u64)? == 1u64
+
+    let ga: [u8] = "nplurals=5; plural=n==1 ? 0 : n==2 ? 1 : n<7 ? 2 : n<11 ? 3 : 4;"
+    assert eval_plural_forms(ga, 1u64)? == 0u64
+    assert eval_plural_forms(ga, 2u64)? == 1u64
+    assert eval_plural_forms(ga, 6u64)? == 2u64
+    assert eval_plural_forms(ga, 10u64)? == 3u64
+    assert eval_plural_forms(ga, 11u64)? == 4u64
+}
+
+test "plural_header_whitespace_and_swapped_order" {
+    let hdr: [u8] = "  plural = (n != 1) ;  nplurals = 2  "
+    let pf: PluralForms = parse_plural_forms_header(hdr)?
+    assert pf.nplurals == 2u32
+    assert pf.eval(hdr, 1u64)? == 0u64
+    assert pf.eval(hdr, 3u64)? == 1u64
+}
+
+test "plural_operators_precedence_and_short_circuit" {
+    assert eval_plural_expr("2 + 3 * 4", 0u64)? == 14u64
+    assert eval_plural_expr("(2 + 3) * 4", 0u64)? == 20u64
+    assert eval_plural_expr("20 - 6 / 2", 0u64)? == 17u64
+    assert eval_plural_expr("!0", 0u64)? == 1u64
+    assert eval_plural_expr("!5", 0u64)? == 0u64
+    assert eval_plural_expr("!!n", 7u64)? == 1u64
+    assert eval_plural_expr("n == 0 ? 0 : 100 / n", 0u64)? == 0u64
+    assert eval_plural_expr("n == 0 ? 0 : 100 / n", 5u64)? == 20u64
+    assert eval_plural_expr("n != 0 && (10 % n == 0)", 0u64)? == 0u64
+    assert eval_plural_expr("n != 0 && (10 % n == 0)", 5u64)? == 1u64
+    assert eval_plural_expr("n == 0 || (10 / n > 1)", 0u64)? == 1u64
+    assert eval_plural_forms("nplurals=2; plural=n;", 5u64)? == 0u64
+}
+
+test "plural_error_handling_div_zero_syntax_depth" {
+    let r1: Result<u64, GettextError> = try eval_plural_expr("10 / n", 0u64)
+    assert match r1 { .Err(.PluralDivisionByZero { .. }) => true, _ => false }
+
+    let r2: Result<u64, GettextError> = try eval_plural_expr("10 % 0", 1u64)
+    assert match r2 { .Err(.PluralDivisionByZero { .. }) => true, _ => false }
+
+    let r3: Result<PluralForms, GettextError> = try parse_plural_forms_header("nplurals=0; plural=0;")
+    assert match r3 { .Err(.InvalidPluralHeader { .. }) => true, _ => false }
+
+    let r4: Result<u64, GettextError> = try eval_plural_expr("n == 1 ? 0", 1u64)
+    assert match r4 { .Err(.InvalidPluralExpr { .. }) => true, _ => false }
+
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 70u64 { deep.push_byte(40u8); k += 1u64 }
+    deep.push_byte(110u8)
+    k = 0u64
+    while k < 70u64 { deep.push_byte(41u8); k += 1u64 }
+    let r5: Result<u64, GettextError> = try eval_plural_expr(deep.view_of(), 1u64)
+    assert match r5 { .Err(.PluralDepthExceeded { .. }) => true, _ => false }
+}
+
+test "error_offset_helpers" {
+    assert GettextError.EmptyInput.offset() == 0u64
+    assert GettextError.InvalidUtf8 { offset: 12u64 }.offset() == 12u64
+    assert GettextError.InvalidPoSyntax { line: 3u64, offset: 42u64 }.offset() == 42u64
+    assert GettextError.UnsupportedMoRevision { major: 1u16, minor: 0u16 }.offset() == 4u64
+    assert GettextError.InvalidPluralExpr { offset: 7u64 }.offset() == 7u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_plural_suite() -> u64 fails { GettextError } {
+    let ru: [u8] = "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);"
+    let ar: [u8] = "nplurals=6; plural=n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 && n%100<=99 ? 4 : 5;"
+    let pf_ru: PluralForms = parse_plural_forms_header(ru)?
+    let pf_ar: PluralForms = parse_plural_forms_header(ar)?
+    let sum: u64 = 0u64
+    let n: u64 = 0u64
+    while n <= 30u64 {
+        sum += pf_ru.eval(ru, n)? + pf_ar.eval(ar, n)?
+        n += 1u64
+    }
+    sum
+}
+
+test "plural_zero_alloc_budget_proof" {
+    let total: u64 = zero_alloc_plural_suite()?
+    assert total > 0u64
+}
+
+priv fn gen_safe_string(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let n: u64 = t.uint_span(min_len, max_len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        match t.pick(12u64) {
+            0u64 => b.push_byte(34u8), // '"'
+            1u64 => b.push_byte(92u8), // '\\'
+            2u64 => b.push_byte(10u8), // '\n'
+            3u64 => b.push_byte(9u8),  // '\t'
+            4u64 => b.push_byte(32u8), // ' '
+            5u64 => b.push_str("é"),
+            6u64 => b.push_str("ç"),
+            7u64 => b.push_str("€"),
+            _ => b.push_byte((97u64 + t.pick(26u64)).to_u8()),
+        }
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+test "property_po_and_mo_round_trip_with_binary_and_pjw_lookup" {
+    let seed: u64 = 1u64
+    while seed <= 20u64 {
+        let t: std.Tape = std.tape.fresh(seed * 7919u64)
+        let cat: PoCatalog = PoCatalog.new()
+        cat.metadata_set("Project-Id-Version", "prop 1.0")
+        cat.metadata_set("Language", "pt_BR")
+        cat.metadata_set("Plural-Forms", "nplurals=2; plural=(n > 1);")
+
+        let count: u64 = t.uint_span(2u64, 14u64)
+        let i: u64 = 0u64
+        while i < count {
+            let id_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            id_b.push_str("k")
+            id_b.push_u64(i)
+            id_b.push_str("_")
+            id_b.push_str(gen_safe_string(mut t, 1u64, 14u64))
+            let id: str = id_b.into_str_lossy()
+
+            let e: PoEntry = PoEntry.new(move id)
+            if t.bool() {
+                e.msgctxt = .Some(gen_safe_string(mut t, 1u64, 6u64))
+            }
+            if t.pick(3u64) == 0u64 {
+                e.msgid_plural = .Some(gen_safe_string(mut t, 2u64, 10u64))
+                e.msgstr_plural.push(gen_safe_string(mut t, 1u64, 10u64))
+                e.msgstr_plural.push(gen_safe_string(mut t, 1u64, 10u64))
+            } else {
+                e.msgstr = .Some(gen_safe_string(mut t, 1u64, 12u64))
+            }
+            cat.entries.push(move e)
+            i += 1u64
+        }
+
+        let po_text: str = write_po(cat)?
+        let po_back: PoCatalog = parse_po(po_text)?
+        assert po_back.metadata == cat.metadata
+        assert po_back.entries.len() == cat.entries.len()
+        i = 0u64
+        while i < cat.entries.len() {
+            assert po_back.entries[i].msgctxt == cat.entries[i].msgctxt
+            assert po_back.entries[i].msgid == cat.entries[i].msgid
+            assert po_back.entries[i].msgid_plural == cat.entries[i].msgid_plural
+            assert po_back.entries[i].msgstr == cat.entries[i].msgstr
+            assert po_back.entries[i].msgstr_plural == cat.entries[i].msgstr_plural
+            i += 1u64
+        }
+
+        let order: ByteOrder = if seed % 2u64 == 0u64 { .BigEndian } else { .LittleEndian }
+        let mo_bytes: Vec<u8> = po_back.to_mo_bytes(order, true)
+        let mo_raw: [u8] = mo_bytes.view_of()
+        let view: MoView = MoView.parse(mo_raw)?
+        assert view.entry_count() == cat.entries.len() + 1u64
+
+        i = 0u64
+        while i < cat.entries.len() {
+            let id_bytes: [u8] = cat.entries[i].msgid
+            let (has_c, ctx_s): (bool, str) = match cat.entries[i].msgctxt {
+                .Some(c) => (true, c.clone()),
+                .None => (false, ""),
+            }
+            let cb: [u8] = ctx_s
+            let r_bin: Option<MoEntryView> = view.lookup(mo_raw, cb, has_c, id_bytes)
+            let r_hash: Option<MoEntryView> = view.lookup_hash(mo_raw, cb, has_c, id_bytes)
+            assert r_bin.is_some()
+            assert r_bin == r_hash
+            i += 1u64
+        }
+        seed += 1u64
+    }
+}
+
+test "property_escape_po_round_trip_arbitrary_unicode" {
+    let seed: u64 = 1u64
+    while seed <= 25u64 {
+        let t: std.Tape = std.tape.fresh(seed * 6151u64)
+        let s: str = gen_safe_string(mut t, 0u64, 48u64)
+        let escaped: str = escape_po(s)
+        assert unescape_po(escaped)? == s
+        seed += 1u64
+    }
+}
+
+test "fuzz_zero_traps_on_arbitrary_po_mo_and_plural_inputs" {
+    let po_alpha: [u8; 18] = [
+        35u8, 126u8, 124u8, 58u8, 44u8, 46u8, 34u8, 92u8, 10u8,
+        13u8, 32u8, 91u8, 93u8, 109u8, 115u8, 103u8, 105u8, 0xFFu8,
+    ]
+    let pl_alpha: [u8; 18] = [
+        110u8, 48u8, 49u8, 63u8, 58u8, 40u8, 41u8, 37u8, 47u8,
+        61u8, 33u8, 60u8, 62u8, 38u8, 124u8, 43u8, 45u8, 59u8,
+    ]
+    let runs: u64 = 0u64
+    let seed: u64 = 1u64
+    while seed <= 45u64 {
+        let t: std.Tape = std.tape.fresh(seed * 104729u64)
+
+        let n_po: u64 = t.uint_span(0u64, 80u64)
+        let b_po: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < n_po {
+            if t.pick(4u64) == 0u64 {
+                b_po.push_byte(t.uint_span(0u64, 255u64).to_u8())
+            } else {
+                b_po.push_byte(po_alpha[t.pick(18u64)])
+            }
+            i += 1u64
+        }
+        let raw_po: [u8] = b_po.view_of()
+        let _ = try parse_po_bytes(raw_po)
+        let pit: PoEntryIter = PoEntryIter.new(raw_po)
+        let steps: u64 = 0u64
+        while steps < 32u64 {
+            let step_res: Result<Option<PoEntrySpan>, GettextError> = try pit.next(raw_po)
+            let done: bool = match step_res {
+                .Ok(.Some(_)) => false,
+                _ => true,
+            }
+            if done { break }
+            steps += 1u64
+        }
+
+        let n_mo: u64 = t.uint_span(0u64, 96u64)
+        let b_mo: std.bytes.Bytes = std.bytes.Bytes.new()
+        if t.bool() {
+            b_mo.push_u32_le(if t.bool() { MO_MAGIC_LE } else { MO_MAGIC_BE })
+        }
+        i = 0u64
+        while i < n_mo {
+            b_mo.push_byte(t.uint_span(0u64, 255u64).to_u8())
+            i += 1u64
+        }
+        let raw_mo: [u8] = b_mo.view_of()
+        let _ = try parse_mo(raw_mo)
+
+        let n_pl: u64 = t.uint_span(0u64, 48u64)
+        let b_pl: std.bytes.Bytes = std.bytes.Bytes.new()
+        i = 0u64
+        while i < n_pl {
+            b_pl.push_byte(pl_alpha[t.pick(18u64)])
+            i += 1u64
+        }
+        let raw_pl: [u8] = b_pl.view_of()
+        let _ = try eval_plural_expr(raw_pl, t.pick(200u64))
+        let _ = try parse_plural_forms_header(raw_pl)
+
+        runs += 1u64
+        seed += 1u64
+    }
+    assert runs == 45u64
+}

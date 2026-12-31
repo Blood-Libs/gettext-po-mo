@@ -1,0 +1,432 @@
+/// Zero-allocation GNU gettext `Plural-Forms` header parser and C-expression evaluator.
+/// Supports full C99 operator precedence for gettext plural expressions:
+/// `?:`, `||`, `&&`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`,
+/// unary `!`, `+`, `-`, parentheses `(...)`, integer literals, and variable `n`.
+/// Proven `@budget(max_heap_allocs: 0)` over borrowed `[u8]`.
+namespace gettext_po_mo
+
+/// Zero-copy parsed `Plural-Forms` header descriptor (`nplurals=N; plural=<expr>;`).
+@derive(Copy, Eq, Show)
+pub struct PluralForms {
+    pub nplurals: u32,
+    pub expr: Span,
+}
+
+/// Evaluate this `PluralForms` rule for count `n` against the original `header_value` buffer.
+/// Following GNU gettext `plural-eval`, if the evaluated index is `>= nplurals`, returns `0`.
+pub fn PluralForms.eval(pf: PluralForms, header_value: [u8], n: u64) -> u64 fails { GettextError } {
+    let raw_idx: u64 = eval_plural_expr(pf.expr.slice(header_value), n)?
+    let limit: u64 = pf.nplurals.to_u64()
+    if limit == 0u64 || raw_idx >= limit {
+        0u64
+    } else {
+        raw_idx
+    }
+}
+
+/// Cursor state for the zero-allocation recursive-descent plural expression evaluator.
+@derive(Copy, Eq, Show)
+priv struct PluralEval {
+    priv pos: u64,
+    priv n: u64,
+    priv depth: u64,
+}
+
+@inline(always)
+priv fn skip_ws(mut ev: PluralEval, src: [u8]) {
+    let len: u64 = src.len()
+    while ev.pos < len && is_ascii_ws(src[ev.pos]) {
+        ev.pos += 1u64
+    }
+}
+
+@inline(always)
+priv fn peek_byte(ev: PluralEval, src: [u8]) -> Option<u8> {
+    if ev.pos < src.len() { .Some(src[ev.pos]) } else { .None }
+}
+
+@inline(always)
+@overflow(trap)
+priv fn peek_pair(ev: PluralEval, src: [u8], a: u8, b: u8) -> bool {
+    ev.pos + 1u64 < src.len() && src[ev.pos] == a && src[ev.pos + 1u64] == b
+}
+
+@overflow(wrap)
+priv fn eval_primary(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    skip_ws(mut ev, src)
+    let len: u64 = src.len()
+    if ev.pos >= len {
+        fail GettextError.InvalidPluralExpr { offset: ev.pos }
+    }
+    let b: u8 = src[ev.pos]
+    if b == 40u8 { // '('
+        if ev.depth >= MAX_PLURAL_DEPTH {
+            fail GettextError.PluralDepthExceeded { limit: MAX_PLURAL_DEPTH }
+        }
+        ev.pos += 1u64
+        ev.depth += 1u64
+        let v: u64 = eval_ternary(mut ev, src, active)?
+        ev.depth -= 1u64
+        skip_ws(mut ev, src)
+        if ev.pos >= len || src[ev.pos] != 41u8 { // ')'
+            fail GettextError.InvalidPluralExpr { offset: ev.pos }
+        }
+        ev.pos += 1u64
+        return v
+    }
+    if b == 110u8 { // 'n'
+        // Ensure not followed by identifier byte
+        let next_p: u64 = ev.pos + 1u64
+        if next_p < len {
+            let nb: u8 = src[next_p]
+            let is_ident: bool = (nb >= 97u8 && nb <= 122u8)
+                || (nb >= 65u8 && nb <= 90u8)
+                || (nb >= 48u8 && nb <= 57u8)
+                || nb == 95u8
+            if is_ident {
+                fail GettextError.InvalidPluralExpr { offset: ev.pos }
+            }
+        }
+        ev.pos = next_p
+        return ev.n
+    }
+    if b >= 48u8 && b <= 57u8 {
+        let start: u64 = ev.pos
+        let acc: u64 = 0u64
+        let digits: u64 = 0u64
+        while ev.pos < len && src[ev.pos] >= 48u8 && src[ev.pos] <= 57u8 {
+            let d: u64 = (src[ev.pos] - 48u8).to_u64()
+            if acc > 1_844_674_407_370_955_161u64 {
+                fail GettextError.InvalidPluralExpr { offset: start }
+            }
+            let acc10: u64 = acc * 10u64
+            if acc10 > std.u64.MAX - d {
+                fail GettextError.InvalidPluralExpr { offset: start }
+            }
+            acc = acc10 + d
+            ev.pos += 1u64
+            digits += 1u64
+        }
+        if digits == 0u64 {
+            fail GettextError.InvalidPluralExpr { offset: start }
+        }
+        return acc
+    }
+    fail GettextError.InvalidPluralExpr { offset: ev.pos }
+}
+
+@overflow(wrap)
+priv fn eval_unary(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    skip_ws(mut ev, src)
+    let len: u64 = src.len()
+    if ev.pos >= len {
+        fail GettextError.InvalidPluralExpr { offset: ev.pos }
+    }
+    let b: u8 = src[ev.pos]
+    if b == 33u8 && !peek_pair(ev, src, 33u8, 61u8) { // '!' (not '!=')
+        if ev.depth >= MAX_PLURAL_DEPTH {
+            fail GettextError.PluralDepthExceeded { limit: MAX_PLURAL_DEPTH }
+        }
+        ev.pos += 1u64
+        ev.depth += 1u64
+        let v: u64 = eval_unary(mut ev, src, active)?
+        ev.depth -= 1u64
+        return if v == 0u64 { 1u64 } else { 0u64 }
+    }
+    if b == 43u8 { // unary '+'
+        if ev.depth >= MAX_PLURAL_DEPTH {
+            fail GettextError.PluralDepthExceeded { limit: MAX_PLURAL_DEPTH }
+        }
+        ev.pos += 1u64
+        ev.depth += 1u64
+        let v: u64 = eval_unary(mut ev, src, active)?
+        ev.depth -= 1u64
+        return v
+    }
+    if b == 45u8 { // unary '-' (unsigned wrapping per C unsigned long)
+        if ev.depth >= MAX_PLURAL_DEPTH {
+            fail GettextError.PluralDepthExceeded { limit: MAX_PLURAL_DEPTH }
+        }
+        ev.pos += 1u64
+        ev.depth += 1u64
+        let v: u64 = eval_unary(mut ev, src, active)?
+        ev.depth -= 1u64
+        return 0u64 - v
+    }
+    eval_primary(mut ev, src, active)?
+}
+
+@overflow(wrap)
+priv fn eval_mul(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    let lhs: u64 = eval_unary(mut ev, src, active)?
+    loop {
+        skip_ws(mut ev, src)
+        let .Some(b) = peek_byte(ev, src) else { break }
+        if b == 42u8 { // '*'
+            ev.pos += 1u64
+            let rhs: u64 = eval_unary(mut ev, src, active)?
+            if active {
+                lhs = lhs * rhs
+            }
+        } else if b == 47u8 { // '/'
+            let op_pos: u64 = ev.pos
+            ev.pos += 1u64
+            let rhs: u64 = eval_unary(mut ev, src, active)?
+            if active {
+                if rhs == 0u64 {
+                    fail GettextError.PluralDivisionByZero { offset: op_pos }
+                }
+                lhs = lhs / rhs
+            }
+        } else if b == 37u8 { // '%'
+            let op_pos: u64 = ev.pos
+            ev.pos += 1u64
+            let rhs: u64 = eval_unary(mut ev, src, active)?
+            if active {
+                if rhs == 0u64 {
+                    fail GettextError.PluralDivisionByZero { offset: op_pos }
+                }
+                lhs = lhs % rhs
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+@overflow(wrap)
+priv fn eval_add(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    let lhs: u64 = eval_mul(mut ev, src, active)?
+    loop {
+        skip_ws(mut ev, src)
+        let .Some(b) = peek_byte(ev, src) else { break }
+        if b == 43u8 { // '+'
+            ev.pos += 1u64
+            let rhs: u64 = eval_mul(mut ev, src, active)?
+            if active {
+                lhs = lhs + rhs
+            }
+        } else if b == 45u8 { // '-'
+            ev.pos += 1u64
+            let rhs: u64 = eval_mul(mut ev, src, active)?
+            if active {
+                lhs = lhs - rhs
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_rel(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    let lhs: u64 = eval_add(mut ev, src, active)?
+    loop {
+        skip_ws(mut ev, src)
+        if peek_pair(ev, src, 60u8, 61u8) { // '<='
+            ev.pos += 2u64
+            let rhs: u64 = eval_add(mut ev, src, active)?
+            if active {
+                lhs = if lhs <= rhs { 1u64 } else { 0u64 }
+            }
+        } else if peek_pair(ev, src, 62u8, 61u8) { // '>='
+            ev.pos += 2u64
+            let rhs: u64 = eval_add(mut ev, src, active)?
+            if active {
+                lhs = if lhs >= rhs { 1u64 } else { 0u64 }
+            }
+        } else if peek_byte(ev, src) is .Some(60u8) { // '<'
+            ev.pos += 1u64
+            let rhs: u64 = eval_add(mut ev, src, active)?
+            if active {
+                lhs = if lhs < rhs { 1u64 } else { 0u64 }
+            }
+        } else if peek_byte(ev, src) is .Some(62u8) { // '>'
+            ev.pos += 1u64
+            let rhs: u64 = eval_add(mut ev, src, active)?
+            if active {
+                lhs = if lhs > rhs { 1u64 } else { 0u64 }
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_eq(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    let lhs: u64 = eval_rel(mut ev, src, active)?
+    loop {
+        skip_ws(mut ev, src)
+        if peek_pair(ev, src, 61u8, 61u8) { // '=='
+            ev.pos += 2u64
+            let rhs: u64 = eval_rel(mut ev, src, active)?
+            if active {
+                lhs = if lhs == rhs { 1u64 } else { 0u64 }
+            }
+        } else if peek_pair(ev, src, 33u8, 61u8) { // '!='
+            ev.pos += 2u64
+            let rhs: u64 = eval_rel(mut ev, src, active)?
+            if active {
+                lhs = if lhs != rhs { 1u64 } else { 0u64 }
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_and(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    let lhs: u64 = eval_eq(mut ev, src, active)?
+    loop {
+        skip_ws(mut ev, src)
+        if peek_pair(ev, src, 38u8, 38u8) { // '&&'
+            ev.pos += 2u64
+            let rhs_active: bool = active && lhs != 0u64
+            let rhs: u64 = eval_eq(mut ev, src, rhs_active)?
+            if active {
+                lhs = if lhs != 0u64 && rhs != 0u64 { 1u64 } else { 0u64 }
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_or(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    let lhs: u64 = eval_and(mut ev, src, active)?
+    loop {
+        skip_ws(mut ev, src)
+        if peek_pair(ev, src, 124u8, 124u8) { // '||'
+            ev.pos += 2u64
+            let rhs_active: bool = active && lhs == 0u64
+            let rhs: u64 = eval_and(mut ev, src, rhs_active)?
+            if active {
+                lhs = if lhs != 0u64 || rhs != 0u64 { 1u64 } else { 0u64 }
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_ternary(mut ev: PluralEval, src: [u8], active: bool) -> u64 fails { GettextError } {
+    let cond: u64 = eval_or(mut ev, src, active)?
+    skip_ws(mut ev, src)
+    if peek_byte(ev, src) is .Some(63u8) { // '?'
+        if ev.depth >= MAX_PLURAL_DEPTH {
+            fail GettextError.PluralDepthExceeded { limit: MAX_PLURAL_DEPTH }
+        }
+        ev.pos += 1u64
+        ev.depth += 1u64
+        let take_then: bool = active && cond != 0u64
+        let take_else: bool = active && cond == 0u64
+        let then_val: u64 = eval_ternary(mut ev, src, take_then)?
+        skip_ws(mut ev, src)
+        if ev.pos >= src.len() || src[ev.pos] != 58u8 { // ':'
+            fail GettextError.InvalidPluralExpr { offset: ev.pos }
+        }
+        ev.pos += 1u64
+        let else_val: u64 = eval_ternary(mut ev, src, take_else)?
+        ev.depth -= 1u64
+        if cond != 0u64 { then_val } else { else_val }
+    } else {
+        cond
+    }
+}
+
+/// Evaluate a GNU gettext plural C-expression (`expr`) for integer count `n` with 0 heap allocations.
+pub fn eval_plural_expr(expr: [u8], n: u64) -> u64 fails { GettextError } {
+    let ev: PluralEval = PluralEval { pos: 0u64, n: n, depth: 0u64 }
+    let val: u64 = eval_ternary(mut ev, expr, true)?
+    skip_ws(mut ev, expr)
+    if ev.pos < expr.len() {
+        fail GettextError.InvalidPluralExpr { offset: ev.pos }
+    }
+    val
+}
+
+/// Validate syntax of a GNU gettext plural C-expression without triggering division-by-zero.
+pub fn validate_plural_expr(expr: [u8]) fails { GettextError } {
+    let ev: PluralEval = PluralEval { pos: 0u64, n: 0u64, depth: 0u64 }
+    let _ = eval_ternary(mut ev, expr, false)?
+    skip_ws(mut ev, expr)
+    if ev.pos < expr.len() {
+        fail GettextError.InvalidPluralExpr { offset: ev.pos }
+    }
+}
+
+priv fn parse_u32_decimal(buf: [u8], start: u64, end: u64) -> u32 fails { GettextError } {
+    let sp: Span = trim_ascii_span(buf, start, end)
+    if sp.is_empty() {
+        fail GettextError.InvalidPluralHeader { offset: start }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = sp.start
+    while i < sp.end {
+        let b: u8 = buf[i]
+        if b < 48u8 || b > 57u8 {
+            fail GettextError.InvalidPluralHeader { offset: i }
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            fail GettextError.InvalidPluralHeader { offset: sp.start }
+        }
+        i += 1u64
+    }
+    acc.to_u32()
+}
+
+/// Parse a `Plural-Forms` header value (`nplurals=N; plural=<expr>;`) with 0 heap allocations.
+/// Validates `nplurals >= 1` and full syntax of the plural expression.
+pub fn parse_plural_forms_header(header_value: [u8]) -> PluralForms fails { GettextError } {
+    let len: u64 = header_value.len()
+    let pos: u64 = 0u64
+    let has_nplurals: bool = false
+    let nplurals: u32 = 0u32
+    let has_expr: bool = false
+    let expr_span: Span = Span.EMPTY
+
+    while pos < len {
+        let semi: u64 = std.bytes.find_byte(header_value, pos, len, 59u8) // ';'
+        let seg: Span = trim_ascii_span(header_value, pos, semi)
+        if !seg.is_empty() {
+            let eq: u64 = std.bytes.find_byte(header_value, seg.start, seg.end, 61u8) // '='
+            if eq >= seg.end {
+                fail GettextError.InvalidPluralHeader { offset: seg.start }
+            }
+            let key_sp: Span = trim_ascii_span(header_value, seg.start, eq)
+            let val_sp: Span = trim_ascii_span(header_value, eq + 1u64, seg.end)
+            let key_bytes: [u8] = key_sp.slice(header_value)
+            if bytes_eq_str(key_bytes, "nplurals") {
+                nplurals = parse_u32_decimal(header_value, val_sp.start, val_sp.end)?
+                has_nplurals = true
+            } else if bytes_eq_str(key_bytes, "plural") {
+                if val_sp.is_empty() {
+                    fail GettextError.InvalidPluralHeader { offset: eq + 1u64 }
+                }
+                expr_span = val_sp
+                has_expr = true
+            } else {
+                fail GettextError.InvalidPluralHeader { offset: key_sp.start }
+            }
+        }
+        pos = if semi < len { semi + 1u64 } else { len }
+    }
+
+    if !has_nplurals || nplurals == 0u32 || !has_expr {
+        fail GettextError.InvalidPluralHeader { offset: 0u64 }
+    }
+    validate_plural_expr(expr_span.slice(header_value))?
+    PluralForms { nplurals: nplurals, expr: expr_span }
+}
+
+/// Convenience helper: parse and evaluate a `Plural-Forms` header value for count `n` with 0 heap allocations.
+pub fn eval_plural_forms(header_value: [u8], n: u64) -> u64 fails { GettextError } {
+    let pf: PluralForms = parse_plural_forms_header(header_value)?
+    pf.eval(header_value, n)?
+}

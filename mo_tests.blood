@@ -1,0 +1,314 @@
+/// Comprehensive test suite for GNU gettext binary `.mo` (`MoView`, O(log N) binary search,
+/// PJW hash table lookup, LE/BE endianness, revisions 0.0 & 0.1, `MoWriter`, `.po` <-> `.mo`
+/// round-trip, corrupted input rejection, and `@budget(max_heap_allocs: 0)` proofs).
+namespace gettext_po_mo
+
+test "mo_pjw_hash_gnu_gettext_reference_vectors" {
+    let empty: [u8] = ""
+    assert pjw_hash(empty) == 0u32
+
+    let a_bytes: [u8] = "a"
+    assert pjw_hash(a_bytes) == 97u32
+
+    let hello: [u8] = "hello"
+    assert pjw_hash(hello) == 7_258_927u32
+
+    // Verified against GNU gettext intl/hash-string.c __hash_string("abcdefgh") (exercises double folding)
+    let abcdefgh: [u8] = "abcdefgh"
+    assert pjw_hash(abcdefgh) == 0x089A_BAA8u32
+
+    // Stops at NUL (plural key hashes identically to its singular msgid)
+    let plural_key: [u8] = "item\u{0000}items"
+    let singular_key: [u8] = "item"
+    assert pjw_hash(plural_key) == pjw_hash(singular_key)
+
+    // Context hash equals msgctxt + 0x04 + msgid
+    let combined: [u8] = "menu\u{0004}Open"
+    let ctx: [u8] = "menu"
+    let id: [u8] = "Open"
+    assert pjw_hash_ctx(ctx, true, id) == pjw_hash(combined)
+    assert pjw_hash_ctx(ctx, false, id) == pjw_hash(id)
+}
+
+test "mo_le_and_be_write_parse_lookup_with_and_without_hash_table" {
+    let mo: MoCatalog = MoCatalog.new()
+    mo.metadata.push(PoHeaderPair.new("Project-Id-Version", "core 1.0"))
+    mo.metadata.push(PoHeaderPair.new("Language", "pt_BR"))
+    mo.metadata.push(PoHeaderPair.new("Content-Type", "text/plain; charset=UTF-8"))
+    mo.entries.push(MoEntry.singular(.None, "Save", "Salvar"))
+    mo.entries.push(MoEntry.singular(.None, "Cancel", "Cancelar"))
+    mo.entries.push(MoEntry.singular(.Some("menu"), "Open", "Abrir (menu)"))
+    mo.entries.push(MoEntry.singular(.Some("dialog"), "Open", "Abrir (diálogo)"))
+    mo.entries.push(MoEntry.singular(.None, "Open", "Abrir"))
+    let pforms: Vec<str> = ["%d arquivo", "%d arquivos"]
+    mo.entries.push(MoEntry.plural(.None, "%d file", "%d files", move pforms))
+    let pforms_ctx: Vec<str> = ["%d aba", "%d abas"]
+    mo.entries.push(MoEntry.plural(.Some("tabs"), "%d tab", "%d tabs", move pforms_ctx))
+
+    let configs: [MoWriteOptions; 4] = [
+        MoWriteOptions { byte_order: .LittleEndian, revision_minor: 0u16, include_hash_table: true },
+        MoWriteOptions { byte_order: .LittleEndian, revision_minor: 1u16, include_hash_table: false },
+        MoWriteOptions { byte_order: .BigEndian, revision_minor: 0u16, include_hash_table: true },
+        MoWriteOptions { byte_order: .BigEndian, revision_minor: 1u16, include_hash_table: false },
+    ]
+
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let cfg: MoWriteOptions = configs[ci]
+        let bytes: Vec<u8> = write_mo_with_options(mo, cfg)
+        let data: [u8] = bytes.view_of()
+
+        let raw_le: u32 = read_u32_le(data, 0u64)
+        if cfg.byte_order == .LittleEndian {
+            assert raw_le == MO_MAGIC_LE
+        } else {
+            assert raw_le == MO_MAGIC_BE
+        }
+
+        let v: MoView = MoView.parse(data)?
+        assert v.byte_order == cfg.byte_order
+        assert v.major == 0u16
+        assert v.minor == cfg.revision_minor
+        assert v.entry_count() == 8u64
+        assert v.has_hash_table() == cfg.include_hash_table
+        assert v.metadata_span(data).is_some()
+
+        let .Some(e_save) = v.lookup_str(data, "Save") else { assert false; break }
+        assert bytes_eq_str(e_save.raw_trans().slice(data), "Salvar")
+
+        let .Some(e_menu) = v.lookup_ctx_str(data, "menu", "Open") else { assert false; break }
+        assert e_menu.has_msgctxt()
+        assert bytes_eq_str(e_menu.msgctxt().slice(data), "menu")
+        assert bytes_eq_str(e_menu.msgid().slice(data), "Open")
+        assert bytes_eq_str(e_menu.raw_trans().slice(data), "Abrir (menu)")
+
+        let .Some(e_dlg) = v.lookup_ctx_str(data, "dialog", "Open") else { assert false; break }
+        assert bytes_eq_str(e_dlg.raw_trans().slice(data), "Abrir (diálogo)")
+
+        let .Some(e_plain) = v.lookup_str(data, "Open") else { assert false; break }
+        assert !e_plain.has_msgctxt()
+        assert bytes_eq_str(e_plain.raw_trans().slice(data), "Abrir")
+
+        let .Some(e_pl) = v.lookup_str(data, "%d file") else { assert false; break }
+        assert e_pl.has_plural()
+        assert bytes_eq_str(e_pl.msgid_plural().slice(data), "%d files")
+        assert e_pl.plural_count(data) == 2u64
+        let .Some(pf0) = e_pl.plural_form(data, 0u64) else { assert false; break }
+        let .Some(pf1) = e_pl.plural_form(data, 1u64) else { assert false; break }
+        assert bytes_eq_str(pf0.slice(data), "%d arquivo")
+        assert bytes_eq_str(pf1.slice(data), "%d arquivos")
+        assert e_pl.plural_form(data, 2u64).is_none()
+
+        let .Some(e_plt) = v.lookup_ctx_str(data, "tabs", "%d tab") else { assert false; break }
+        assert e_plt.has_msgctxt()
+        assert e_plt.has_plural()
+
+        let empty: [u8; 0] = []
+        assert v.lookup_hash(data, empty, false, "Save") == .Some(e_save)
+        assert v.lookup_hash(data, "menu", true, "Open") == .Some(e_menu)
+        assert v.lookup_hash(data, "tabs", true, "%d tab") == .Some(e_plt)
+        assert v.lookup_str(data, "Nonexistent").is_none()
+        assert v.lookup_hash(data, empty, false, "Nonexistent").is_none()
+        assert v.lookup_ctx_str(data, "wrong", "Open").is_none()
+        assert v.lookup_hash(data, "wrong", true, "Open").is_none()
+
+        let parsed: MoCatalog = parse_mo(data)?
+        assert parsed.metadata == mo.metadata
+        assert parsed.entries.len() == 7u64
+        ci += 1u64
+    }
+}
+
+test "mo_large_catalog_pjw_hash_collisions_and_lexicographic_sort" {
+    let mo: MoCatalog = MoCatalog.new()
+    mo.metadata.push(PoHeaderPair.new("Language", "de"))
+    // Insert 64 entries in reverse order to exercise sorting + double-hashing probes
+    let i: u64 = 64u64
+    while i > 0u64 {
+        i -= 1u64
+        let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+        kb.push_str("msg.key.")
+        kb.push_u64(i)
+        let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+        vb.push_str("Nachricht #")
+        vb.push_u64(i)
+        let ctx: Option<str> = if i % 3u64 == 0u64 { .Some("ui") } else { .None }
+        mo.entries.push(MoEntry.singular(move ctx, kb.into_str_lossy(), vb.into_str_lossy()))
+    }
+
+    let bytes_le: Vec<u8> = write_mo_with_options(mo, MoWriteOptions {
+        byte_order: .LittleEndian,
+        revision_minor: 0u16,
+        include_hash_table: true,
+    })
+    let raw: [u8] = bytes_le.view_of()
+    let v: MoView = MoView.parse(raw)?
+    assert v.entry_count() == 65u64
+    assert v.has_hash_table()
+
+    // Every single key must be found identically by binary search and PJW hash lookup
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+        kb.push_str("msg.key.")
+        kb.push_u64(k)
+        let key_s: str = kb.into_str_lossy()
+        let key_b: [u8] = key_s
+        let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+        vb.push_str("Nachricht #")
+        vb.push_u64(k)
+        let want_s: str = vb.into_str_lossy()
+
+        let has_c: bool = k % 3u64 == 0u64
+        let cb: [u8] = if has_c { "ui" } else { "" }
+        let r_bin: Option<MoEntryView> = v.lookup(raw, cb, has_c, key_b)
+        let r_hash: Option<MoEntryView> = v.lookup_hash(raw, cb, has_c, key_b)
+        assert r_bin == r_hash
+        let .Some(found) = r_bin else { assert false; break }
+        assert bytes_eq_str(found.raw_trans().slice(raw), want_s)
+        k += 1u64
+    }
+    assert v.lookup_str(raw, "msg.key.999").is_none()
+    assert v.lookup_hash(raw, "", false, "msg.key.999").is_none()
+}
+
+test "mo_without_metadata_entry" {
+    let mo: MoCatalog = MoCatalog.new()
+    mo.entries.push(MoEntry.singular(.None, "Yes", "Sim"))
+    mo.entries.push(MoEntry.singular(.None, "No", "Não"))
+    let bytes: Vec<u8> = write_mo(mo)
+    let raw: [u8] = bytes.view_of()
+    let v: MoView = MoView.parse(raw)?
+    assert v.entry_count() == 2u64
+    assert v.metadata_span(raw).is_none()
+    let .Some(e_yes) = v.lookup_str(raw, "Yes") else { assert false; return }
+    assert bytes_eq_str(e_yes.raw_trans().slice(raw), "Sim")
+    let parsed: MoCatalog = parse_mo(raw)?
+    assert parsed.metadata.is_empty()
+    assert parsed.entries.len() == 2u64
+}
+
+test "po_to_mo_to_po_exact_round_trip_filters_fuzzy_untranslated_obsolete" {
+    let po_src: str = "msgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: rt 1.0\\n\"\n\"Language: es\\n\"\n\"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n\nmsgid \"Hello\"\nmsgstr \"Hola\"\n\n#, fuzzy\nmsgid \"Draft\"\nmsgstr \"Borrador\"\n\nmsgid \"Missing\"\nmsgstr \"\"\n\nmsgctxt \"nav\"\nmsgid \"Home\"\nmsgstr \"Inicio\"\n\nmsgid \"1 apple\"\nmsgid_plural \"%d apples\"\nmsgstr[0] \"1 manzana\"\nmsgstr[1] \"%d manzanas\"\n\n#~ msgid \"Obsolete\"\n#~ msgstr \"Obsoleto\"\n"
+    let po1: PoCatalog = parse_po(po_src)?
+    assert po1.entries.len() == 6u64
+    assert po1.translated_count() == 3u64
+    assert po1.fuzzy_count() == 1u64
+    assert po1.obsolete_count() == 1u64
+
+    let mo_bytes: Vec<u8> = po1.to_mo_bytes(.BigEndian, true)
+    let mo_cat: MoCatalog = parse_mo(mo_bytes.view_of())?
+    assert mo_cat.entries.len() == 3u64
+    assert mo_cat.metadata_get("Language") == .Some("es")
+
+    let po2: PoCatalog = PoCatalog.from_mo(mo_cat)
+    let po2_str: str = write_po(po2)?
+    let po3: PoCatalog = parse_po(po2_str)?
+    assert po3.metadata == po1.metadata
+    assert po3.entries.len() == 3u64
+    assert po3.find(.None, "Hello") is .Some(_)
+    assert po3.find(.Some("nav"), "Home") is .Some(_)
+    assert po3.find(.None, "1 apple") is .Some(_)
+    assert po3.find(.None, "Draft").is_none()
+    assert po3.find(.None, "Missing").is_none()
+}
+
+test "mo_corrupted_and_adversarial_inputs_rejected" {
+    // 1. Truncated (< 28 bytes)
+    let short: [u8; 8] = [0xDEu8, 0x12u8, 0x04u8, 0x95u8, 0u8, 0u8, 0u8, 0u8]
+    let r1: Result<MoView, GettextError> = try MoView.parse(short)
+    assert match r1 { .Err(.TruncatedMo { .. }) => true, _ => false }
+
+    // 2. Bad magic
+    let bad_magic: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_magic.push_u32_le(0x1234_5678u32)
+    let k: u64 = 0u64
+    while k < 6u64 { bad_magic.push_u32_le(0u32); k += 1u64 }
+    let r2: Result<MoView, GettextError> = try MoView.parse(bad_magic.view_of())
+    assert match r2 { .Err(.InvalidMoMagic { raw_le }) => raw_le == 0x1234_5678u32, _ => false }
+
+    // 3. Unsupported revision (major = 2, minor = 0)
+    let bad_rev: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_rev.push_u32_le(MO_MAGIC_LE)
+    bad_rev.push_u32_le(0x0002_0000u32)
+    k = 0u64
+    while k < 5u64 { bad_rev.push_u32_le(0u32); k += 1u64 }
+    let r3: Result<MoView, GettextError> = try MoView.parse(bad_rev.view_of())
+    assert match r3 { .Err(.UnsupportedMoRevision { major, minor }) => major == 2u16 && minor == 0u16, _ => false }
+
+    // 4. Out-of-bounds orig table
+    let bad_off: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_off.push_u32_le(MO_MAGIC_LE)
+    bad_off.push_u32_le(0u32)
+    bad_off.push_u32_le(5u32)
+    bad_off.push_u32_le(28u32)
+    bad_off.push_u32_le(68u32)
+    bad_off.push_u32_le(0u32)
+    bad_off.push_u32_le(0u32)
+    let r4: Result<MoView, GettextError> = try MoView.parse(bad_off.view_of())
+    assert match r4 { .Err(.InvalidMoOffset { .. }) => true, _ => false }
+
+    // 5. Missing NUL terminator
+    let mo: MoCatalog = MoCatalog.new()
+    mo.entries.push(MoEntry.singular(.None, "hi", "oi"))
+    let valid_bytes: Vec<u8> = write_mo(mo)
+    let mut_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move valid_bytes)
+    let last_idx: u64 = mut_b.len() - 1u64
+    mut_b.set(last_idx, 88u8)
+    let r5: Result<MoView, GettextError> = try MoView.parse(mut_b.view_of())
+    assert match r5 { .Err(.MissingMoNulTerminator { .. }) => true, _ => false }
+
+    // 6. Invalid hash table bounds
+    let bad_ht: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_ht.push_u32_le(MO_MAGIC_LE)
+    bad_ht.push_u32_le(0u32)
+    bad_ht.push_u32_le(0u32)
+    bad_ht.push_u32_le(28u32)
+    bad_ht.push_u32_le(28u32)
+    bad_ht.push_u32_le(17u32)
+    bad_ht.push_u32_le(28u32)
+    let r6: Result<MoView, GettextError> = try MoView.parse(bad_ht.view_of())
+    assert match r6 { .Err(.InvalidMoHashTable { .. }) => true, _ => false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mo_probe(data: [u8]) -> (u64, u64, u64) fails { GettextError } {
+    let v: MoView = MoView.parse(data)?
+    let cnt: u64 = v.entry_count()
+    let empty: [u8; 0] = []
+    let len_bin: u64 = match v.lookup_str(data, "Delete") {
+        .Some(e) => e.raw_trans().len(),
+        .None => 0u64,
+    }
+    let len_hash: u64 = match v.lookup_hash(data, "ctx", true, "Confirm") {
+        .Some(e) => e.raw_trans().len(),
+        .None => 0u64,
+    }
+    let _ = v.lookup_hash(data, empty, false, "Missing")
+    (cnt, len_bin, len_hash)
+}
+
+test "mo_zero_alloc_view_binary_search_and_pjw_lookup_budget_proof" {
+    let mo: MoCatalog = MoCatalog.new()
+    mo.metadata.push(PoHeaderPair.new("Language", "pt_BR"))
+    mo.entries.push(MoEntry.singular(.None, "Delete", "Excluir"))
+    mo.entries.push(MoEntry.singular(.Some("ctx"), "Confirm", "Confirmar"))
+    mo.entries.push(MoEntry.singular(.None, "Alpha", "Alfa"))
+    mo.entries.push(MoEntry.singular(.None, "Zeta", "Zeta"))
+    let bytes: Vec<u8> = write_mo(mo)
+    let (cnt, len_bin, len_hash) = zero_alloc_mo_probe(bytes.view_of())?
+    assert cnt == 5u64
+    assert len_bin == 7u64
+    assert len_hash == 9u64
+}
+
+test "mo_empty_catalog_valid_28_byte_file" {
+    let mo: MoCatalog = MoCatalog.new()
+    let bytes: Vec<u8> = write_mo(mo)
+    assert bytes.len() == 28u64
+    let v: MoView = MoView.parse(bytes.view_of())?
+    assert v.entry_count() == 0u64
+    assert v.lookup_str(bytes.view_of(), "anything").is_none()
+    let parsed: MoCatalog = parse_mo(bytes.view_of())?
+    assert parsed.entries.is_empty()
+}

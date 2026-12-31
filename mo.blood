@@ -1,0 +1,914 @@
+/// GNU gettext Binary Machine Object (`.mo`) zero-copy / zero-allocation reader (`MoView`)
+/// with O(log N) binary search, GNU gettext PJW hash table lookup, owned `MoCatalog` AST,
+/// bidirectional `.po` <-> `.mo` conversion, and canonical LE/BE `MoWriter`.
+namespace gettext_po_mo
+
+priv const NO_SPLIT: u32 = 0xFFFF_FFFFu32
+
+/// Advance a GNU gettext PJW 32-bit hash (`intl/hash-string.c`) over `bytes`.
+/// Pure wrapping arithmetic; proven `@budget(max_heap_allocs: 0)`.
+@overflow(wrap)
+pub fn pjw_hash_update(h0: u32, bytes: [u8]) -> u32 {
+    let h: u32 = h0
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        h = (h << 4u32) + bytes[i].to_u32()
+        let g: u32 = h & 0xF000_0000u32
+        if g != 0u32 {
+            h = h ^ (g >> 24u32)
+            h = h ^ g
+        }
+        i += 1u64
+    }
+    h
+}
+
+/// Compute the GNU gettext PJW 32-bit hash of `bytes` (stopping at the first NUL byte if any,
+/// matching C `hash_string(const char *)`).
+@overflow(wrap)
+pub fn pjw_hash(bytes: [u8]) -> u32 {
+    let nul: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len(), 0u8)
+    pjw_hash_update(0u32, bytes[0u64..nul])
+}
+
+/// Compute the GNU gettext PJW 32-bit hash for a `(msgctxt, msgid)` lookup key
+/// (`[msgctxt, 0x04, msgid]` when `has_ctxt` is true, or `msgid` otherwise) with 0 allocations.
+@overflow(wrap)
+pub fn pjw_hash_ctx(ctxt: [u8], has_ctxt: bool, msgid: [u8]) -> u32 {
+    let h: u32 = 0u32
+    if has_ctxt {
+        h = pjw_hash_update(h, ctxt)
+        let eot: [u8; 1] = [MO_EOT_BYTE]
+        h = pjw_hash_update(h, eot)
+    }
+    let nul: u64 = std.bytes.find_byte(msgid, 0u64, msgid.len(), 0u8)
+    pjw_hash_update(h, msgid[0u64..nul])
+}
+
+/// Compact 24-byte zero-copy view of a single entry inside a `.mo` binary buffer (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct MoEntryView {
+    pub orig_start: u32,
+    pub orig_len: u32,
+    pub trans_start: u32,
+    pub trans_len: u32,
+    /// Relative offset of `0x04` (EOT) inside `orig`, or `0xFFFF_FFFF` if no `msgctxt`.
+    priv ctxt_eot_rel: u32,
+    /// Relative offset of `0x00` (NUL) inside `orig`, or `0xFFFF_FFFF` if singular.
+    priv plural_nul_rel: u32,
+}
+
+/// Full original key span (`[msgctxt\x04]msgid[\x00msgid_plural]`).
+@inline(always)
+pub fn MoEntryView.raw_orig(e: MoEntryView) -> Span {
+    let s: u64 = e.orig_start.to_u64()
+    Span.new(s, s + e.orig_len.to_u64())
+}
+
+/// Full translation span (`msgstr` or `msgstr[0]\x00msgstr[1]\x00...`).
+@inline(always)
+pub fn MoEntryView.raw_trans(e: MoEntryView) -> Span {
+    let s: u64 = e.trans_start.to_u64()
+    Span.new(s, s + e.trans_len.to_u64())
+}
+
+/// True iff this `.mo` entry carries a `msgctxt` prefix (`0x04` EOT present).
+@inline(always)
+pub fn MoEntryView.has_msgctxt(e: MoEntryView) -> bool {
+    e.ctxt_eot_rel != NO_SPLIT
+}
+
+/// Context span (`msgctxt`), or `Span.EMPTY` if absent.
+@inline(always)
+pub fn MoEntryView.msgctxt(e: MoEntryView) -> Span {
+    if e.ctxt_eot_rel == NO_SPLIT {
+        Span.EMPTY
+    } else {
+        let s: u64 = e.orig_start.to_u64()
+        Span.new(s, s + e.ctxt_eot_rel.to_u64())
+    }
+}
+
+/// True iff this `.mo` entry is plural (`0x00` NUL separator present in original key).
+@inline(always)
+pub fn MoEntryView.has_plural(e: MoEntryView) -> bool {
+    e.plural_nul_rel != NO_SPLIT
+}
+
+/// Singular `msgid` span (between optional `msgctxt\x04` and optional `\x00msgid_plural`).
+@inline(always)
+pub fn MoEntryView.msgid(e: MoEntryView) -> Span {
+    let base: u64 = e.orig_start.to_u64()
+    let s: u64 = if e.ctxt_eot_rel == NO_SPLIT { base } else { base + e.ctxt_eot_rel.to_u64() + 1u64 }
+    let end: u64 = if e.plural_nul_rel == NO_SPLIT { base + e.orig_len.to_u64() } else { base + e.plural_nul_rel.to_u64() }
+    Span.new(s, end)
+}
+
+/// Plural `msgid_plural` span, or `Span.EMPTY` if singular.
+@inline(always)
+pub fn MoEntryView.msgid_plural(e: MoEntryView) -> Span {
+    if e.plural_nul_rel == NO_SPLIT {
+        Span.EMPTY
+    } else {
+        let base: u64 = e.orig_start.to_u64()
+        Span.new(base + e.plural_nul_rel.to_u64() + 1u64, base + e.orig_len.to_u64())
+    }
+}
+
+/// Count NUL-separated plural forms in `raw_trans` (returns `1` for singular entries).
+pub fn MoEntryView.plural_count(e: MoEntryView, data: [u8]) -> u64 {
+    if !e.has_plural() {
+        return 1u64
+    }
+    let count: u64 = 1u64
+    let p: u64 = e.trans_start.to_u64()
+    let end: u64 = p + e.trans_len.to_u64()
+    while p < end {
+        let nul: u64 = std.bytes.find_byte(data, p, end, 0u8)
+        if nul >= end {
+            break
+        }
+        count += 1u64
+        p = nul + 1u64
+    }
+    count
+}
+
+/// Return the `form_idx`-th NUL-separated translation form span from `raw_trans` (0-alloc).
+pub fn MoEntryView.plural_form(e: MoEntryView, data: [u8], form_idx: u64) -> Option<Span> {
+    if !e.has_plural() {
+        return if form_idx == 0u64 { .Some(e.raw_trans()) } else { .None }
+    }
+    let cur: u64 = 0u64
+    let p: u64 = e.trans_start.to_u64()
+    let end: u64 = p + e.trans_len.to_u64()
+    loop {
+        let nul: u64 = std.bytes.find_byte(data, p, end, 0u8)
+        if cur == form_idx {
+            return .Some(Span.new(p, nul))
+        }
+        if nul >= end {
+            return .None
+        }
+        cur += 1u64
+        p = nul + 1u64
+    }
+}
+
+/// Compact 40-byte zero-copy, zero-allocation validated view over a GNU gettext `.mo` file (`@derive(Copy)`).
+/// Supports LE (`0x950412de`) & BE (`0xde120495`), revisions `0.0` & `0.1`,
+/// O(log N) binary search (`lookup`), and O(1) PJW hash table lookup (`lookup_hash`).
+@derive(Copy, Eq, Show)
+pub struct MoView {
+    pub total_len: u64,
+    pub nstrings: u32,
+    pub orig_table_offset: u32,
+    pub trans_table_offset: u32,
+    pub hash_table_size: u32,
+    pub hash_table_offset: u32,
+    pub major: u16,
+    pub minor: u16,
+    pub byte_order: ByteOrder,
+}
+
+/// Validate and construct a zero-copy `MoView` over `data` with 0 heap allocations.
+/// Verifies magic number, revision (`0.0` or `0.1`), table bounds, hash table bounds,
+/// and every entry's offset/length and trailing NUL terminator.
+pub fn MoView.parse(data: [u8]) -> MoView fails { GettextError } {
+    let n: u64 = data.len()
+    if n < 28u64 {
+        fail GettextError.TruncatedMo { needed: 28u64, available: n }
+    }
+    let raw_magic_le: u32 = read_u32_le(data, 0u64)
+    let order: ByteOrder = if raw_magic_le == MO_MAGIC_LE {
+        .LittleEndian
+    } else if raw_magic_le == MO_MAGIC_BE {
+        .BigEndian
+    } else {
+        fail GettextError.InvalidMoMagic { raw_le: raw_magic_le }
+    }
+
+    let rev: u32 = read_u32_order(data, 4u64, order)
+    let major: u16 = ((rev >> 16u32) & 0xFFFFu32).to_u16()
+    let minor: u16 = (rev & 0xFFFFu32).to_u16()
+    if major != 0u16 || minor > 1u16 {
+        fail GettextError.UnsupportedMoRevision { major: major, minor: minor }
+    }
+
+    let nstrings: u32 = read_u32_order(data, 8u64, order)
+    let orig_off: u32 = read_u32_order(data, 12u64, order)
+    let trans_off: u32 = read_u32_order(data, 16u64, order)
+    let hash_sz: u32 = read_u32_order(data, 20u64, order)
+    let hash_off: u32 = read_u32_order(data, 24u64, order)
+
+    let table_bytes: u64 = nstrings.to_u64() * 8u64
+    let orig_end: u64 = orig_off.to_u64() + table_bytes
+    if orig_off.to_u64() > n || orig_end > n {
+        fail GettextError.InvalidMoOffset {
+            offset: orig_off.to_u64(),
+            len: table_bytes,
+            total: n,
+        }
+    }
+    let trans_end: u64 = trans_off.to_u64() + table_bytes
+    if trans_off.to_u64() > n || trans_end > n {
+        fail GettextError.InvalidMoOffset {
+            offset: trans_off.to_u64(),
+            len: table_bytes,
+            total: n,
+        }
+    }
+    if hash_sz > 0u32 {
+        let hbytes: u64 = hash_sz.to_u64() * 4u64
+        if hash_off.to_u64() > n || hash_off.to_u64() + hbytes > n {
+            fail GettextError.InvalidMoHashTable { size: hash_sz, offset: hash_off }
+        }
+    }
+
+    let i: u64 = 0u64
+    let count: u64 = nstrings.to_u64()
+    while i < count {
+        let od: u64 = orig_off.to_u64() + i * 8u64
+        let olen: u64 = read_u32_order(data, od, order).to_u64()
+        let ooff: u64 = read_u32_order(data, od + 4u64, order).to_u64()
+        if ooff > n || olen >= n - ooff {
+            fail GettextError.InvalidMoOffset { offset: ooff, len: olen, total: n }
+        }
+        if data[ooff + olen] != 0u8 {
+            fail GettextError.MissingMoNulTerminator { offset: ooff + olen }
+        }
+
+        let td: u64 = trans_off.to_u64() + i * 8u64
+        let tlen: u64 = read_u32_order(data, td, order).to_u64()
+        let toff: u64 = read_u32_order(data, td + 4u64, order).to_u64()
+        if toff > n || tlen >= n - toff {
+            fail GettextError.InvalidMoOffset { offset: toff, len: tlen, total: n }
+        }
+        if data[toff + tlen] != 0u8 {
+            fail GettextError.MissingMoNulTerminator { offset: toff + tlen }
+        }
+        i += 1u64
+    }
+
+    MoView {
+        total_len: n,
+        nstrings: nstrings,
+        orig_table_offset: orig_off,
+        trans_table_offset: trans_off,
+        hash_table_size: hash_sz,
+        hash_table_offset: hash_off,
+        major: major,
+        minor: minor,
+        byte_order: order,
+    }
+}
+
+/// Number of entries in the `.mo` table (including the `""` metadata entry when present).
+@inline(always)
+pub fn MoView.entry_count(v: MoView) -> u64 {
+    v.nstrings.to_u64()
+}
+
+/// True iff this `.mo` file contains a usable PJW hash table (`hash_table_size > 2`).
+@inline(always)
+pub fn MoView.has_hash_table(v: MoView) -> bool {
+    v.hash_table_size > 2u32
+}
+
+/// Decode entry `idx` into a zero-copy `MoEntryView` (0 heap allocations).
+pub fn MoView.get_entry(v: MoView, data: [u8], idx: u64) -> Option<MoEntryView> {
+    if idx >= v.nstrings.to_u64() || data.len() < v.total_len {
+        return .None
+    }
+    let od: u64 = v.orig_table_offset.to_u64() + idx * 8u64
+    let olen32: u32 = read_u32_order(data, od, v.byte_order)
+    let ooff32: u32 = read_u32_order(data, od + 4u64, v.byte_order)
+    let olen: u64 = olen32.to_u64()
+    let ooff: u64 = ooff32.to_u64()
+
+    let td: u64 = v.trans_table_offset.to_u64() + idx * 8u64
+    let tlen32: u32 = read_u32_order(data, td, v.byte_order)
+    let toff32: u32 = read_u32_order(data, td + 4u64, v.byte_order)
+
+    let nul_pos: u64 = std.bytes.find_byte(data, ooff, ooff + olen, 0u8)
+    let plural_rel: u32 = if nul_pos < ooff + olen { (nul_pos - ooff).to_u32() } else { NO_SPLIT }
+    let head_end: u64 = nul_pos
+
+    let eot_pos: u64 = std.bytes.find_byte(data, ooff, head_end, MO_EOT_BYTE)
+    let ctxt_rel: u32 = if eot_pos < head_end { (eot_pos - ooff).to_u32() } else { NO_SPLIT }
+
+    .Some(MoEntryView {
+        orig_start: ooff32,
+        orig_len: olen32,
+        trans_start: toff32,
+        trans_len: tlen32,
+        ctxt_eot_rel: ctxt_rel,
+        plural_nul_rel: plural_rel,
+    })
+}
+
+/// Return the metadata translation span (entry 0 if its original key is `""`).
+pub fn MoView.metadata_span(v: MoView, data: [u8]) -> Option<Span> {
+    let .Some(first) = v.get_entry(data, 0u64) else {
+        return .None
+    }
+    if first.orig_len == 0u32 {
+        .Some(first.raw_trans())
+    } else {
+        .None
+    }
+}
+
+/// Zero-allocation lexicographic comparison between a `(ctxt, has_ctxt, msgid)` lookup key
+/// and a `.mo` entry's primary key (`raw_orig[..first_nul]`).
+@inline
+priv fn cmp_lookup_key(entry_key: [u8], ctxt: [u8], has_ctxt: bool, msgid: [u8]) -> i32 {
+    let e_len: u64 = entry_key.len()
+    let k_len: u64 = if has_ctxt { ctxt.len() + 1u64 + msgid.len() } else { msgid.len() }
+    let c_len: u64 = ctxt.len()
+    let min_len: u64 = if e_len < k_len { e_len } else { k_len }
+    let i: u64 = 0u64
+    while i < min_len {
+        let kb: u8 = if has_ctxt {
+            if i < c_len {
+                ctxt[i]
+            } else if i == c_len {
+                MO_EOT_BYTE
+            } else {
+                msgid[i - c_len - 1u64]
+            }
+        } else {
+            msgid[i]
+        }
+        let eb: u8 = entry_key[i]
+        if kb != eb {
+            return if kb < eb { -1i32 } else { 1i32 }
+        }
+        i += 1u64
+    }
+    if k_len < e_len {
+        -1i32
+    } else if k_len > e_len {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+@inline
+priv fn entry_primary_key(v: MoView, data: [u8], idx: u64) -> [u8] from { data } {
+    let od: u64 = v.orig_table_offset.to_u64() + idx * 8u64
+    let olen: u64 = read_u32_order(data, od, v.byte_order).to_u64()
+    let ooff: u64 = read_u32_order(data, od + 4u64, v.byte_order).to_u64()
+    let nul_pos: u64 = std.bytes.find_byte(data, ooff, ooff + olen, 0u8)
+    data[ooff..nul_pos]
+}
+
+/// Zero-allocation O(log N) binary search over the sorted `.mo` original strings table.
+/// Matches GNU gettext `dcigettext`: compares `[ctxt\x04]msgid` against each entry's key
+/// up to its first NUL byte. Proven `@budget(max_heap_allocs: 0)`.
+pub fn MoView.lookup(v: MoView, data: [u8], ctxt: [u8], has_ctxt: bool, msgid: [u8]) -> Option<MoEntryView> {
+    if v.nstrings == 0u32 || data.len() < v.total_len {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = v.nstrings.to_u64()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let ekey: [u8] = entry_primary_key(v, data, mid)
+        let ord: i32 = cmp_lookup_key(ekey, ctxt, has_ctxt, msgid)
+        if ord == 0i32 {
+            return v.get_entry(data, mid)
+        } else if ord < 0i32 {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    .None
+}
+
+/// Convenience zero-alloc binary search by `msgid` (no context).
+pub fn MoView.lookup_str(v: MoView, data: [u8], msgid: str) -> Option<MoEntryView> {
+    let mb: [u8] = msgid
+    let empty: [u8; 0] = []
+    v.lookup(data, empty, false, mb)
+}
+
+/// Convenience zero-alloc binary search by `(msgctxt, msgid)`.
+pub fn MoView.lookup_ctx_str(v: MoView, data: [u8], ctxt: str, msgid: str) -> Option<MoEntryView> {
+    let cb: [u8] = ctxt
+    let mb: [u8] = msgid
+    v.lookup(data, cb, true, mb)
+}
+
+/// Zero-allocation O(1) amortized lookup using the embedded GNU gettext PJW hash table.
+/// Automatically falls back to O(log N) binary search (`lookup`) if no hash table is present.
+pub fn MoView.lookup_hash(v: MoView, data: [u8], ctxt: [u8], has_ctxt: bool, msgid: [u8]) -> Option<MoEntryView> {
+    if v.hash_table_size <= 2u32 {
+        return v.lookup(data, ctxt, has_ctxt, msgid)
+    }
+    if v.nstrings == 0u32 || data.len() < v.total_len {
+        return .None
+    }
+    let hval: u64 = pjw_hash_ctx(ctxt, has_ctxt, msgid).to_u64()
+    let sz: u64 = v.hash_table_size.to_u64()
+    let idx: u64 = hval % sz
+    let incr: u64 = 1u64 + (hval % (sz - 2u64))
+    let probes: u64 = 0u64
+    while probes < sz {
+        let slot_off: u64 = v.hash_table_offset.to_u64() + idx * 4u64
+        let nstr: u32 = read_u32_order(data, slot_off, v.byte_order)
+        if nstr == 0u32 {
+            return .None
+        }
+        let entry_idx: u64 = nstr.to_u64() - 1u64
+        if entry_idx < v.nstrings.to_u64() {
+            let ekey: [u8] = entry_primary_key(v, data, entry_idx)
+            if cmp_lookup_key(ekey, ctxt, has_ctxt, msgid) == 0i32 {
+                return v.get_entry(data, entry_idx)
+            }
+        }
+        if idx >= sz - incr {
+            idx = idx - (sz - incr)
+        } else {
+            idx = idx + incr
+        }
+        probes += 1u64
+    }
+    .None
+}
+
+/// Owned `.mo` message entry.
+@derive(Eq, Show)
+pub struct MoEntry {
+    pub msgctxt: Option<str>,
+    pub msgid: str,
+    pub msgid_plural: Option<str>,
+    pub msgstr: Option<str>,
+    pub msgstr_plural: Vec<str>,
+}
+
+/// Construct a singular `MoEntry`.
+pub fn MoEntry.singular(move msgctxt: Option<str>, move msgid: str, move msgstr: str) -> MoEntry {
+    MoEntry {
+        msgctxt: move msgctxt,
+        msgid: move msgid,
+        msgid_plural: .None,
+        msgstr: .Some(move msgstr),
+        msgstr_plural: [],
+    }
+}
+
+/// Construct a plural `MoEntry`.
+pub fn MoEntry.plural(move msgctxt: Option<str>, move msgid: str, move msgid_plural: str, move msgstr_plural: Vec<str>) -> MoEntry {
+    MoEntry {
+        msgctxt: move msgctxt,
+        msgid: move msgid,
+        msgid_plural: .Some(move msgid_plural),
+        msgstr: .None,
+        msgstr_plural: move msgstr_plural,
+    }
+}
+
+/// Owned GNU gettext `.mo` catalog.
+@derive(Eq, Show)
+pub struct MoCatalog {
+    pub byte_order: ByteOrder,
+    pub major_version: u16,
+    pub minor_version: u16,
+    pub metadata: Vec<PoHeaderPair>,
+    pub entries: Vec<MoEntry>,
+}
+
+/// Construct an empty `MoCatalog` (default little-endian, revision `0.0`).
+pub fn MoCatalog.new() -> MoCatalog {
+    MoCatalog {
+        byte_order: .LittleEndian,
+        major_version: 0u16,
+        minor_version: 0u16,
+        metadata: [],
+        entries: [],
+    }
+}
+
+/// Look up a metadata header value by exact key.
+pub fn MoCatalog.metadata_get(mo: MoCatalog, key: str) -> Option<view str> from { mo } {
+    let i: u64 = 0u64
+    let n: u64 = mo.metadata.len()
+    while i < n {
+        if mo.metadata.get_view(i) is .Some(pair) {
+            if pair.key == key {
+                return .Some(pair.value)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parse a `.mo` binary buffer into an owned `MoCatalog`.
+pub fn parse_mo(data: [u8]) -> MoCatalog fails { GettextError } {
+    let view: MoView = MoView.parse(data)?
+    let cat: MoCatalog = MoCatalog {
+        byte_order: view.byte_order,
+        major_version: view.major,
+        minor_version: view.minor,
+        metadata: [],
+        entries: [],
+    }
+    let count: u64 = view.entry_count()
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(ev) = view.get_entry(data, i) else { break }
+        if i == 0u64 && ev.orig_len == 0u32 {
+            cat.metadata = parse_metadata_pairs(ev.raw_trans().slice(data))?
+            i += 1u64
+            continue
+        }
+        let msgctxt: Option<str> = if ev.has_msgctxt() {
+            let csp: Span = ev.msgctxt()
+            .Some(bytes_to_str(csp.slice(data), csp.start)?)
+        } else {
+            .None
+        }
+        let id_sp: Span = ev.msgid()
+        let msgid: str = bytes_to_str(id_sp.slice(data), id_sp.start)?
+        if ev.has_plural() {
+            let pl_sp: Span = ev.msgid_plural()
+            let msgid_plural: str = bytes_to_str(pl_sp.slice(data), pl_sp.start)?
+            let forms: Vec<str> = []
+            let pcount: u64 = ev.plural_count(data)
+            let k: u64 = 0u64
+            while k < pcount {
+                if ev.plural_form(data, k) is .Some(fsp) {
+                    forms.push(bytes_to_str(fsp.slice(data), fsp.start)?)
+                }
+                k += 1u64
+            }
+            cat.entries.push(MoEntry {
+                msgctxt: move msgctxt,
+                msgid: move msgid,
+                msgid_plural: .Some(move msgid_plural),
+                msgstr: .None,
+                msgstr_plural: move forms,
+            })
+        } else {
+            let tr_sp: Span = ev.raw_trans()
+            let msgstr: str = bytes_to_str(tr_sp.slice(data), tr_sp.start)?
+            cat.entries.push(MoEntry {
+                msgctxt: move msgctxt,
+                msgid: move msgid,
+                msgid_plural: .None,
+                msgstr: .Some(move msgstr),
+                msgstr_plural: [],
+            })
+        }
+        i += 1u64
+    }
+    cat
+}
+
+/// Convert a `PoCatalog` into a `MoCatalog`, keeping metadata and only active, non-fuzzy translated entries
+/// (matching GNU `msgfmt` and `rspolib`).
+pub fn MoCatalog.from_po(po: PoCatalog) -> MoCatalog {
+    let mo: MoCatalog = MoCatalog.new()
+    let i: u64 = 0u64
+    while i < po.metadata.len() {
+        mo.metadata.push(po.metadata[i].clone_pair())
+        i += 1u64
+    }
+    i = 0u64
+    while i < po.entries.len() {
+        if po.entries[i].is_translated() {
+            let ctx: Option<str> = match po.entries[i].msgctxt {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            let id: str = po.entries[i].msgid.clone()
+            let pl: Option<str> = match po.entries[i].msgid_plural {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            let ms: Option<str> = match po.entries[i].msgstr {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            let forms: Vec<str> = []
+            let k: u64 = 0u64
+            while k < po.entries[i].msgstr_plural.len() {
+                forms.push(po.entries[i].msgstr_plural[k].clone())
+                k += 1u64
+            }
+            mo.entries.push(MoEntry {
+                msgctxt: move ctx,
+                msgid: move id,
+                msgid_plural: move pl,
+                msgstr: move ms,
+                msgstr_plural: move forms,
+            })
+        }
+        i += 1u64
+    }
+    mo
+}
+
+/// Convert a `MoCatalog` back into a `PoCatalog`.
+pub fn PoCatalog.from_mo(mo: MoCatalog) -> PoCatalog {
+    let po: PoCatalog = PoCatalog.new()
+    let i: u64 = 0u64
+    while i < mo.metadata.len() {
+        po.metadata.push(mo.metadata[i].clone_pair())
+        i += 1u64
+    }
+    i = 0u64
+    while i < mo.entries.len() {
+        let e: PoEntry = PoEntry.new(mo.entries[i].msgid.clone())
+        e.msgctxt = match mo.entries[i].msgctxt {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        e.msgid_plural = match mo.entries[i].msgid_plural {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        e.msgstr = match mo.entries[i].msgstr {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        let k: u64 = 0u64
+        while k < mo.entries[i].msgstr_plural.len() {
+            e.msgstr_plural.push(mo.entries[i].msgstr_plural[k].clone())
+            k += 1u64
+        }
+        po.entries.push(move e)
+        i += 1u64
+    }
+    po
+}
+
+/// Options controlling canonical `.mo` binary serialization.
+@derive(Copy, Eq, Show)
+pub struct MoWriteOptions {
+    pub byte_order: ByteOrder,
+    pub revision_minor: u16,
+    pub include_hash_table: bool,
+}
+
+/// Default `.mo` write options: Little-Endian, revision `0.0`, with PJW hash table enabled.
+pub fn MoWriteOptions.default() -> MoWriteOptions {
+    MoWriteOptions {
+        byte_order: .LittleEndian,
+        revision_minor: 0u16,
+        include_hash_table: true,
+    }
+}
+
+priv struct MoPairBytes {
+    priv orig: Vec<u8>,
+    priv trans: Vec<u8>,
+}
+
+priv fn is_prime_u64(n: u64) -> bool {
+    if n < 2u64 {
+        return false
+    }
+    if n == 2u64 || n == 3u64 {
+        return true
+    }
+    if n % 2u64 == 0u64 || n % 3u64 == 0u64 {
+        return false
+    }
+    let d: u64 = 5u64
+    while d * d <= n {
+        if n % d == 0u64 || n % (d + 2u64) == 0u64 {
+            return false
+        }
+        d += 6u64
+    }
+    true
+}
+
+priv fn next_prime_u64(start: u64) -> u64 {
+    let n: u64 = if start < 3u64 { 3u64 } else if start % 2u64 == 0u64 { start + 1u64 } else { start }
+    while !is_prime_u64(n) {
+        n += 2u64
+    }
+    n
+}
+
+priv fn encode_metadata_bytes(metadata: Vec<PoHeaderPair>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < metadata.len() {
+        out.push_str(metadata[i].key)
+        out.push_str(": ")
+        out.push_str(metadata[i].value)
+        out.push_byte(10u8)
+        i += 1u64
+    }
+    out.into_vec()
+}
+
+/// Canonical `.mo` binary writer (LE/BE, lexicographically sorted keys, optional PJW hash table).
+pub struct MoWriter {
+    pub options: MoWriteOptions,
+    priv pairs: Vec<MoPairBytes>,
+}
+
+/// Construct a new `MoWriter` with `options`.
+pub fn MoWriter.new(options: MoWriteOptions) -> MoWriter {
+    MoWriter { options: options, pairs: [] }
+}
+
+/// Add a singular entry `(msgctxt, msgid, msgstr)` to this `MoWriter`.
+pub fn MoWriter.add_singular(mut w: MoWriter, msgctxt: Option<str>, msgid: str, msgstr: str) {
+    let orig: std.bytes.Bytes = std.bytes.Bytes.new()
+    if msgctxt is .Some(ctx) {
+        orig.push_str(ctx)
+        orig.push_byte(MO_EOT_BYTE)
+    }
+    orig.push_str(msgid)
+    let trans: std.bytes.Bytes = std.bytes.Bytes.new()
+    trans.push_str(msgstr)
+    w.pairs.push(MoPairBytes { orig: orig.into_vec(), trans: trans.into_vec() })
+}
+
+/// Add a plural entry `(msgctxt, msgid, msgid_plural, msgstr_plural)` to this `MoWriter`.
+pub fn MoWriter.add_plural(mut w: MoWriter, msgctxt: Option<str>, msgid: str, msgid_plural: str, msgstr_plural: Vec<str>) {
+    let orig: std.bytes.Bytes = std.bytes.Bytes.new()
+    if msgctxt is .Some(ctx) {
+        orig.push_str(ctx)
+        orig.push_byte(MO_EOT_BYTE)
+    }
+    orig.push_str(msgid)
+    orig.push_byte(0u8)
+    orig.push_str(msgid_plural)
+
+    let trans: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = msgstr_plural.len()
+    while i < n {
+        if i > 0u64 {
+            trans.push_byte(0u8)
+        }
+        trans.push_str(msgstr_plural[i])
+        i += 1u64
+    }
+    w.pairs.push(MoPairBytes { orig: orig.into_vec(), trans: trans.into_vec() })
+}
+
+/// Add all metadata and entries from a `MoCatalog` into this `MoWriter`.
+pub fn MoWriter.add_catalog(mut w: MoWriter, mo: MoCatalog) {
+    if !mo.metadata.is_empty() {
+        let meta_bytes: Vec<u8> = encode_metadata_bytes(mo.metadata)
+        w.pairs.push(MoPairBytes { orig: [], trans: move meta_bytes })
+    }
+    let i: u64 = 0u64
+    while i < mo.entries.len() {
+        if mo.entries[i].msgid_plural is .Some(pl) {
+            w.add_plural(mo.entries[i].msgctxt, mo.entries[i].msgid, pl, mo.entries[i].msgstr_plural)
+        } else {
+            let ms: str = match mo.entries[i].msgstr {
+                .Some(s) => s.clone(),
+                .None => "",
+            }
+            w.add_singular(mo.entries[i].msgctxt, mo.entries[i].msgid, ms)
+        }
+        i += 1u64
+    }
+}
+
+/// Finalize and emit the canonical `.mo` binary bytes.
+pub fn MoWriter.finish(mut w: MoWriter) -> Vec<u8> {
+    w.pairs.sort_by { a, b => std.bytes.cmp(a.orig, b.orig) }
+
+    let n: u64 = w.pairs.len()
+    let order: ByteOrder = w.options.byte_order
+    let orig_table_off: u64 = 28u64
+    let trans_table_off: u64 = orig_table_off + n * 8u64
+    let hash_table_off: u64 = trans_table_off + n * 8u64
+    let hash_size: u64 = if w.options.include_hash_table && n > 0u64 {
+        next_prime_u64((n * 4u64) / 3u64 + 1u64)
+    } else {
+        0u64
+    }
+    let orig_strings_off: u64 = hash_table_off + hash_size * 4u64
+
+    let orig_pool_len: u64 = 0u64
+    let trans_pool_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        orig_pool_len += w.pairs[i].orig.len() + 1u64
+        trans_pool_len += w.pairs[i].trans.len() + 1u64
+        i += 1u64
+    }
+    let trans_strings_off: u64 = orig_strings_off + orig_pool_len
+    let total_bytes: u64 = trans_strings_off + trans_pool_len
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+
+    // Header (7 * u32 = 28 bytes): magic is always 0x950412de written in target endianness
+    push_u32_order(mut out, MO_MAGIC_LE, order)
+    push_u32_order(mut out, w.options.revision_minor.to_u32(), order)
+    push_u32_order(mut out, n.to_u32(), order)
+    push_u32_order(mut out, orig_table_off.to_u32(), order)
+    push_u32_order(mut out, trans_table_off.to_u32(), order)
+    push_u32_order(mut out, hash_size.to_u32(), order)
+    push_u32_order(mut out, hash_table_off.to_u32(), order)
+
+    let cur_o: u64 = orig_strings_off
+    i = 0u64
+    while i < n {
+        let olen: u64 = w.pairs[i].orig.len()
+        push_u32_order(mut out, olen.to_u32(), order)
+        push_u32_order(mut out, cur_o.to_u32(), order)
+        cur_o += olen + 1u64
+        i += 1u64
+    }
+
+    let cur_t: u64 = trans_strings_off
+    i = 0u64
+    while i < n {
+        let tlen: u64 = w.pairs[i].trans.len()
+        push_u32_order(mut out, tlen.to_u32(), order)
+        push_u32_order(mut out, cur_t.to_u32(), order)
+        cur_t += tlen + 1u64
+        i += 1u64
+    }
+
+    if hash_size > 0u64 {
+        let table: Vec<u32> = Vec.filled(hash_size, 0u32)
+        i = 0u64
+        while i < n {
+            let hval: u64 = pjw_hash(w.pairs[i].orig).to_u64()
+            let idx: u64 = hval % hash_size
+            let incr: u64 = 1u64 + (hval % (hash_size - 2u64))
+            while table[idx] != 0u32 {
+                if idx >= hash_size - incr {
+                    idx = idx - (sz_minus(hash_size, incr))
+                } else {
+                    idx = idx + incr
+                }
+            }
+            let _ = std.Vec.replace(mut table, idx, (i + 1u64).to_u32()) catch {
+                std.NotFound { .. } => 0u32,
+            }
+            i += 1u64
+        }
+        let s: u64 = 0u64
+        while s < hash_size {
+            push_u32_order(mut out, table[s], order)
+            s += 1u64
+        }
+    }
+
+    i = 0u64
+    while i < n {
+        out.push_bytes(w.pairs[i].orig)
+        out.push_byte(0u8)
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < n {
+        out.push_bytes(w.pairs[i].trans)
+        out.push_byte(0u8)
+        i += 1u64
+    }
+
+    out.into_vec()
+}
+
+@inline(always)
+priv fn sz_minus(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+/// Serialize a `MoCatalog` with explicit `MoWriteOptions`.
+pub fn write_mo_with_options(mo: MoCatalog, opts: MoWriteOptions) -> Vec<u8> {
+    let w: MoWriter = MoWriter.new(opts)
+    w.add_catalog(mo)
+    w.finish()
+}
+
+/// Serialize a `MoCatalog` with default options (Little-Endian, revision `0.0`, PJW hash table).
+pub fn write_mo(mo: MoCatalog) -> Vec<u8> {
+    write_mo_with_options(mo, MoWriteOptions.default())
+}
+
+/// Compile a `PoCatalog` directly into canonical `.mo` bytes.
+pub fn po_to_mo(po: PoCatalog, opts: MoWriteOptions) -> Vec<u8> {
+    let mo: MoCatalog = MoCatalog.from_po(po)
+    write_mo_with_options(mo, opts)
+}
+
+/// Convenience method: compile this `PoCatalog` to `.mo` bytes.
+pub fn PoCatalog.to_mo_bytes(po: PoCatalog, byte_order: ByteOrder, include_hash_table: bool) -> Vec<u8> {
+    po_to_mo(po, MoWriteOptions {
+        byte_order: byte_order,
+        revision_minor: 0u16,
+        include_hash_table: include_hash_table,
+    })
+}
