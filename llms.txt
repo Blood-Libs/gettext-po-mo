@@ -1,0 +1,26 @@
+# gettext-po-mo (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc GNU gettext .po & binary .mo (LE/BE + PJW hash + O(log N) lookup) codec with C99 Plural-Forms evaluator & canonical PoWriter/MoWriter
+
+- Version: v0.1.0
+- Package name: gettext_po_mo
+- Install: `blood pkg add github:Blood-Libs/gettext-po-mo@v0.1.0 --name gettext_po_mo`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/gettext-po-mo
+- Docs: https://blood-libs.github.io/gettext-po-mo/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.288 ms vs Rust 1.898 ms (6.59x Rust/Blood)
+- WASM32: Blood 0.379 ms vs Rust 3.457 ms
+- Native ELF: Blood 176.7 KiB vs Rust 389.3 KiB (-55%)
+- Peak RSS: Blood 1912 KiB vs Rust 3320 KiB (-42%)
+
+## Modules (5 source files, 4350 LOC, 30 pub fn)
+- `error.blood` (225 LOC, 10 pub fn, 9 pub types)
+- `escape.blood` (239 LOC, 5 pub fn, 2 pub types)
+- `mo.blood` (914 LOC, 7 pub fn, 6 pub types)
+- `plural.blood` (432 LOC, 4 pub fn, 1 pub types)
+- `po.blood` (1457 LOC, 4 pub fn, 9 pub types)
