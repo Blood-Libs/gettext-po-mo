@@ -24,3 +24,6 @@
 - `mo.blood` (914 LOC, 7 pub fn, 6 pub types)
 - `plural.blood` (432 LOC, 4 pub fn, 1 pub types)
 - `po.blood` (1457 LOC, 4 pub fn, 9 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
